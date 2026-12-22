@@ -13,6 +13,12 @@ RUST=${RUST_IMAGE:-rust:1.96-alpine}
 LABEL="collab-code-probe=$$"
 failures=0
 
+# gVisor needs several host threads per process, so a host limit of 64 would
+# kill the whole sandbox at about 10 processes. The limit of 64 is therefore
+# set inside gVisor, with a looser host limit as a second barrier.
+if [ "$RUNTIME" = runsc ]; then PROCESS_LIMITS=(--pids-limit 256 --ulimit nproc=64:64)
+else PROCESS_LIMITS=(--pids-limit 64); fi
+
 cleanup() { docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f >/dev/null 2>&1; }
 trap cleanup EXIT
 
@@ -27,7 +33,7 @@ sandbox() {
   timeout 60 docker run -i --name "probe-$$-$name" --label "$LABEL" \
     --runtime "$RUNTIME" --pull never --network none --read-only \
     --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
-    --memory "$memory" --memory-swap "$memory" --cpus 1 --pids-limit 64 \
+    --memory "$memory" --memory-swap "$memory" --cpus 1 "${PROCESS_LIMITS[@]}" \
     --ulimit nofile=256:256 --ulimit core=0 --ipc none --log-driver none \
     --tmpfs "/work:rw,nosuid,nodev,size=64m,mode=1777$work" --workdir /work \
     "$@" 2>&1
