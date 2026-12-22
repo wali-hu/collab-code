@@ -28,11 +28,11 @@ jobs:
       - name: Install gVisor
         if: matrix.runtime == 'runsc'
         run: |
-          url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+          url=https://storage.googleapis.com/gvisor/releases/release/20261222.0/$(uname -m)
           cd "$(mktemp -d)"
-          curl -fsSL --remote-name-all "$url"/{runsc,runsc.sha512,containerd-shim-runsc-v1,containerd-shim-runsc-v1.sha512}
-          sha512sum -c runsc.sha512 containerd-shim-runsc-v1.sha512
-          sudo install -m 755 runsc containerd-shim-runsc-v1 /usr/local/bin
+          curl -fsSL --remote-name-all "$url"/gvisor.tar.zstd "$url"/gvisor.tar.zstd.sha512
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
           sudo runsc install
           sudo systemctl restart docker
           runsc --version
