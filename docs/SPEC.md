@@ -185,12 +185,13 @@ A CRDT is a data structure whose copies always reach the same result once they h
 
 `SyncEngine` has no network, clock or async code. Callers pass in bytes and get bytes back. The same convergence tests can therefore run natively, in WASM, and over real sockets.
 
-Four details that would cause bugs if missed:
+Five details that would cause bugs if missed:
 
 1. **Text offsets must be UTF-16 on both sides.** JavaScript counts UTF-16 units, while yrs defaults to UTF-8 bytes (**Documented** in its source). With the default, the first emoji would shift every later edit.
 2. **Line endings must not be rewritten.** CodeMirror normalizes `\r\n` by default, which would shift offsets. The shim fixes the line separator to `\n`, so `\r` stays an ordinary character.
 3. **Undo comes from yrs, not CodeMirror.** CodeMirror's own history could undo other people's edits.
 4. **The server must not be built with `panic = "abort"`.** A bug triggered by a hostile update should end one room task, not the whole process.
+5. **yrs can panic on hostile input.** Version 0.28.2 panics while decoding an update or state vector that contains a client ID of 2^53 or more (**Measured**, found by the R8 fuzz test). `collab-core` must turn this into an ordinary "malformed" error, because a room task that dies also interrupts everyone else in that room.
 
 ### 3.4 Rendering and hydration
 
@@ -387,7 +388,7 @@ The submitted code is hostile. It will try to reach the network, read secrets, u
 | Runtime | `runsc` (gVisor), required in production; `runc` allowed locally | Direct access to the host kernel |
 | Memory | 256 MiB, or 512 MiB for Rust; no swap | Memory exhaustion |
 | CPU | 1 core | Starving other runs |
-| Processes | 64 | Fork bombs |
+| Processes | 64 (see the note below) | Fork bombs |
 | Open files / core dumps | 256 / 0 | Resource exhaustion |
 | IPC | `none` | Shared-memory abuse |
 | Wall time | 10 s, or 30 s for Rust including compilation | Infinite loops |
@@ -396,11 +397,19 @@ The submitted code is hostile. It will try to reach the network, read secrets, u
 | Mounts, devices, environment | None added | Access to the host or secrets |
 | Images | Pinned by digest, pulled at deploy time only | Changed or missing images |
 
-**Evidence so far:**
+**Process limit and gVisor.** gVisor uses several host threads for each sandboxed process. With a host limit of 64 the whole sandbox died at about 10 processes, which would break honest programs. Under gVisor, the limit of 64 is therefore set *inside* the sandbox (`nproc`), with a host limit of 256 as a second barrier. Under `runc`, the host limit of 64 is enough.
 
-- **Measured:** a container with a similar flag set (256 MiB, 0.5 CPU, 32 MiB tmpfs) on this machine had only a loopback interface, "Network unreachable", a read-only root, zero capabilities and seccomp active. A memory hog was killed with exit code 137, a fork bomb was refused, and the tmpfs stopped at its limit.
-- **Measured:** `rustc` peaked at about 130 MB and 2.0 s for a small optimized program. The 512 MiB limit leaves room for larger programs and for tmpfs, which counts towards memory.
-- These were quick checks, not the test suite. Rules R22 to R26 cover this properly.
+**Evidence so far** (**Measured** with `scripts/sandbox-probe.sh`, December 2026):
+
+| Machine | `runc` | gVisor 20261222.0 |
+|---|---|---|
+| Development machine, x86-64 | All checks pass | Not tested: gVisor is not installed there |
+| GitHub Actions, x86-64 | All checks pass | All checks pass |
+| GitHub Actions, arm64 | All checks pass | All checks pass |
+
+- The probe covers normal programs in all three languages, identity, privileged operations, network access, memory, processes, disk, CPU and killing an endless loop.
+- `rustc` peaked at about 130 MB and 2.0 s for a small optimized program on the development machine. The 512 MiB limit leaves room for larger programs and for tmpfs, which counts towards memory.
+- The probe tests Docker's settings, not our runner, which does not exist yet. Rules R22 to R26 cover the runner. The Oracle VM itself also has to pass the probe before the first deploy.
 
 ### 6.4 Life of a run
 
@@ -860,7 +869,7 @@ Approved on 2026-12-23.
 
 An automated test cannot log in to the real GitHub without a real account's password and 2FA. Tests therefore use [`mock-oauth2-server`](https://github.com/navikt/mock-oauth2-server) 8.1.0 in Docker. Despite its name, it is a standalone OAuth 2.0 and OpenID Connect server that the app talks to over HTTP. No OAuth code is faked in our tests.
 
-It was chosen over Dex because its user-info response can carry GitHub's own fields (`id`, `login`, `avatar_url`). The app needs only different URLs in its configuration, not a test-only code path.
+It was chosen over Dex because its user-info response can carry GitHub's own fields (`id`, `login`, `avatar_url`). The app needs only different URLs in its configuration, not a test-only code path. **Measured:** version 8.1.0 returned these fields, and it rejected a reused code, a wrong PKCE verifier and an invalid access token. It has an arm64 image.
 
 **What it does not check:** the client secret, and whether the redirect URL is registered. GitHub checks both. The manual check after each deploy covers them, and the README says so.
 
