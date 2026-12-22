@@ -27,7 +27,6 @@ pub const TEXT_NAME: &str = "content";
 /// Client IDs have 53 bits, the largest whole number JavaScript can count to.
 pub const MAX_CLIENT_ID: u64 = (1 << 53) - 1;
 
-const GC: u8 = 0;
 const DELETED: u8 = 1;
 const STRING: u8 = 4;
 const HAS_ORIGIN: u8 = 0x80;
@@ -260,9 +259,6 @@ impl<'a> Input<'a> {
     /// neighbour at the time it was written.
     fn block(&mut self) -> Result<(u32, [Option<Id>; 2]), Malformed> {
         let info = self.byte()?;
-        if info == GC {
-            return Ok((self.u32()?, [None, None]));
-        }
         let mut neighbours = [None, None];
         if info & HAS_ORIGIN != 0 {
             neighbours[0] = Some(self.id()?);
@@ -283,6 +279,8 @@ impl<'a> Input<'a> {
                 let units = self.string()?.encode_utf16().count();
                 u32::try_from(units).map_err(|_| Malformed)?
             }
+            // Includes garbage blocks. yrs makes them only from the children of
+            // nested types, and drops text that is attached to them on loading.
             _ => return Err(Malformed),
         };
         Ok((length, neighbours))

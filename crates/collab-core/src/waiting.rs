@@ -42,11 +42,11 @@ impl Waiting {
     /// Keeps an update until every client in `missing` has reached its clock.
     pub fn add(&mut self, update: &[u8], contents: Contents, missing: &[(u64, u32)]) {
         let parts = parts(&contents);
-        if self.parts + parts > MAX_PARTS || self.bytes + update.len() > MAX_BYTES {
-            self.clear();
-        }
         if parts > MAX_PARTS || update.len() > MAX_BYTES {
             return;
+        }
+        if self.parts + parts > MAX_PARTS || self.bytes + update.len() > MAX_BYTES {
+            self.clear();
         }
         let key = self.next_key;
         self.next_key += 1;

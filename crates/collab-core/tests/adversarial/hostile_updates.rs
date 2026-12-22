@@ -1,7 +1,7 @@
 use collab_core::{ApplyError, CloseCode, Frame, SyncEngine, first_divergence};
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use crate::common::{apply_like_editor, edit, engine, js_len};
+use crate::common::{apply_like_editor, edit, engine};
 use crate::wire::{block, number, string, text_block, update};
 
 const TOO_BIG_ID: u64 = 1 << 53;
@@ -220,6 +220,8 @@ fn splitting_an_emoji_keeps_copies_and_editors_equal() {
 #[cfg(not(target_arch = "wasm32"))]
 mod properties {
     use proptest::prelude::*;
+
+    use crate::common::js_len;
 
     use super::*;
 

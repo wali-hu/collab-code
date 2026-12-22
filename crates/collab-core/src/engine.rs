@@ -412,9 +412,7 @@ impl SyncEngine {
     }
 
     fn encoded_state(&self) -> Vec<u8> {
-        self.doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default())
+        encode(&self.doc)
     }
 
     fn state_has_room_for(&mut self, growth: usize) -> bool {
@@ -439,24 +437,35 @@ impl SyncEngine {
             return Ok(growth);
         }
         // Close to a limit: try the updates on a copy and measure the result.
-        let current = Update::decode_v1(&self.encoded_state());
-        let current = current.map_err(|_| ApplyError::InvalidUpdate)?;
+        // The copy joins pieces of text that are still split in this document,
+        // so it shows the growth but not the size.
+        let state = self.encoded_state();
+        let current = Update::decode_v1(&state).map_err(|_| ApplyError::InvalidUpdate)?;
         let (copy, text) = new_document(MAX_CLIENT_ID);
-        let mut txn = copy.transact_mut();
-        for update in std::iter::once(current).chain(decode_all(batch)?) {
-            txn.apply_update(update)
-                .map_err(|_| ApplyError::InvalidUpdate)?;
-        }
-        drop(txn);
-        let txn = copy.transact();
-        let state = txn.encode_state_as_update_v1(&StateVector::default());
-        if text.get_string(&txn).len() > self.limits.max_text_bytes
-            || state.len() > self.limits.max_state_bytes
+        apply_all(&copy, vec![current])?;
+        let before = encode(&copy).len();
+        apply_all(&copy, decode_all(batch)?)?;
+        let added = encode(&copy).len().saturating_sub(before);
+        if text.get_string(&copy.transact()).len() > self.limits.max_text_bytes
+            || state.len() + added > self.limits.max_state_bytes
         {
             return Err(ApplyError::DocumentTooLarge);
         }
         Ok(growth)
     }
+}
+
+fn encode(doc: &Doc) -> Vec<u8> {
+    doc.transact()
+        .encode_state_as_update_v1(&StateVector::default())
+}
+
+fn apply_all(doc: &Doc, updates: Vec<Update>) -> Result<(), ApplyError> {
+    let mut txn = doc.transact_mut();
+    updates
+        .into_iter()
+        .try_for_each(|update| txn.apply_update(update))
+        .map_err(|_| ApplyError::InvalidUpdate)
 }
 
 fn decode_all(batch: &[(Vec<u8>, Contents)]) -> Result<Vec<Update>, ApplyError> {
