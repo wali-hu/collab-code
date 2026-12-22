@@ -569,8 +569,10 @@ Rule numbers are permanent. A dropped rule is marked "removed" and its number is
 **R2. Text positions are UTF-16 in the browser and on the server.** Layers: U, P, B
 - Must pass:
   - Editing after `😀`, `é`, Arabic text and `\r\n` puts text in the same place on all clients
+  - Inserting directly before, after or between two emoji works, and so does deleting or replacing a whole emoji
 - Must fail:
   - An edit beyond the end of the document returns `OutOfBounds`, without a panic or any change
+  - An edit whose start or end falls inside a UTF-16 surrogate pair (the middle of an emoji) returns `SplitsCharacter` and changes nothing, even if other edits in the same step are valid
 
 **R3. Only owners and editors can change the document.** Layers: I, W
 - Must pass:

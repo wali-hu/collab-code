@@ -6,6 +6,7 @@
 mod common;
 mod r01_convergence;
 mod r02_positions;
+mod r02_surrogate_pairs;
 mod r07_undo;
 mod r08_malformed_input;
 mod r09_size_limits;

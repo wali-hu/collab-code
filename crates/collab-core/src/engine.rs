@@ -42,6 +42,8 @@ pub struct Received {
 pub enum EditError {
     #[error("position is outside the document")]
     OutOfBounds,
+    #[error("position is inside a character")]
+    SplitsCharacter,
     #[error("document size limit reached")]
     DocumentTooLarge,
 }
