@@ -1,0 +1,23 @@
+[package]
+name = "collab-core"
+description = "Document sync engine and wire protocol shared by the browser and the server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+yrs.workspace = true
+
+[dev-dependencies]
+fastrand = "=2.5.0"
+wasm-bindgen-test = "=0.3.80"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = "=1.12.0"
+
+[lints]
+workspace = true

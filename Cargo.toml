@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+repository = "https://github.com/wali-hu/collab-code"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+thiserror = "=2.0.21"
+yrs = "=0.28.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Never set `panic = "abort"` for the server: a panic must end one room task,
+# not the whole process (docs/SPEC.md, section 3.3).
+[profile.release]
+lto = "thin"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
