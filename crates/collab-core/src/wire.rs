@@ -5,9 +5,10 @@
 //! clocks, and read freed memory when shared types are deleted in unusual ways.
 //!
 //! A document here is a single plain text, so an honest client only ever sends
-//! text, deletions and gaps. This module accepts exactly that part of the
-//! format and refuses everything else, so the risky parts of yrs are never
-//! reached. Reading stops at the first problem and nothing is allocated from a
+//! text and deletions. This module accepts exactly that part of the format and
+//! refuses everything else, so the risky parts of yrs are never reached. It also
+//! reports which earlier edits an update builds on, because yrs must never get
+//! an update that it cannot apply yet (see `waiting`). Reading stops at the first problem and nothing is allocated from a
 //! length the sender claims.
 //!
 //! The format is the Yjs update encoding, version 1. In short:
@@ -17,7 +18,8 @@
 //! delete set = count, { client, count, { clock, length } }
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 /// Name of the shared text inside the yrs document.
 pub const TEXT_NAME: &str = "content";
@@ -28,34 +30,91 @@ pub const MAX_CLIENT_ID: u64 = (1 << 53) - 1;
 const GC: u8 = 0;
 const DELETED: u8 = 1;
 const STRING: u8 = 4;
-const SKIP: u8 = 10;
 const HAS_ORIGIN: u8 = 0x80;
 const HAS_RIGHT_ORIGIN: u8 = 0x40;
+
+/// yrs calculates with clocks as signed 32-bit numbers.
+const MAX_CLOCK: u32 = i32::MAX as u32;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Malformed;
 
-/// Returns the number of blocks and deleted ranges in the update.
-pub fn check_update(bytes: &[u8]) -> Result<usize, Malformed> {
-    let mut input = Input(bytes);
-    let mut parts = 0;
+/// Position of one character: who inserted it, and their clock at the time.
+type Id = (u64, u32);
 
-    let mut clients = HashSet::new();
+/// What an update contains and what has to be there before it.
+#[derive(Debug)]
+pub struct Contents {
+    /// Clients with new blocks, and their clock after the update.
+    pub reaches: HashMap<u64, u32>,
+    /// Clients whose earlier edits this update builds on, and the clock that a
+    /// document must have reached for each of them.
+    pub needs: HashMap<u64, u32>,
+    pub blocks: usize,
+    pub deleted_ranges: usize,
+}
+
+/// One client's blocks. Their clocks follow each other without gaps.
+struct Section {
+    start: u32,
+    end: u32,
+    blocks: Range<usize>,
+}
+
+struct Block {
+    end: u32,
+    neighbours: [Option<Id>; 2],
+}
+
+/// Accepts plain text and deletions, in an order in which they can be applied.
+pub fn check_update(bytes: &[u8]) -> Result<Contents, Malformed> {
+    let mut input = Input(bytes);
+    let mut sections = Vec::new();
+    let mut blocks = Vec::new();
+    let mut section_of = HashMap::new();
     for _ in 0..input.u32()? {
-        let blocks = input.u32()?;
-        if !clients.insert(input.client()?) {
+        let count = input.u32()?;
+        let client = input.client()?;
+        if count == 0 || section_of.insert(client, sections.len()).is_some() {
             return Err(Malformed);
         }
-        let mut clock = input.u32()?;
-        for _ in 0..blocks {
-            clock = advance(clock, input.block()?)?;
-            parts += 1;
+        let start = input.u32()?;
+        let first = blocks.len();
+        let mut end = start;
+        for _ in 0..count {
+            let (length, neighbours) = input.block()?;
+            end = advance(end, length)?;
+            blocks.push(Block { end, neighbours });
         }
+        sections.push(Section {
+            start,
+            end,
+            blocks: first..blocks.len(),
+        });
+    }
+    if has_cycle(&sections, &blocks, &section_of) {
+        return Err(Malformed);
     }
 
-    clients.clear();
+    let mut needs = HashMap::new();
+    let mut need = |client: u64, clock: u32| {
+        let inside = section_of
+            .get(&client)
+            .is_some_and(|&s: &usize| (sections[s].start..=sections[s].end).contains(&clock));
+        if clock > 0 && !inside {
+            let highest = needs.entry(client).or_insert(clock);
+            *highest = clock.max(*highest);
+        }
+    };
+    for &(client, clock) in blocks.iter().flat_map(|b| b.neighbours.iter().flatten()) {
+        need(client, clock + 1);
+    }
+
+    let mut deleted_ranges = 0;
+    let mut clients = HashSet::new();
     for _ in 0..input.u32()? {
-        if !clients.insert(input.client()?) {
+        let client = input.client()?;
+        if !clients.insert(client) {
             return Err(Malformed);
         }
         let mut end = 0;
@@ -65,11 +124,62 @@ pub fn check_update(bytes: &[u8]) -> Result<usize, Malformed> {
                 return Err(Malformed);
             }
             end = advance(start, input.u32()?)?;
-            parts += 1;
+            deleted_ranges += 1;
         }
+        need(client, end);
     }
     input.finish()?;
-    Ok(parts)
+
+    let mut reaches = HashMap::new();
+    for (&client, &s) in &section_of {
+        let Section { start, end, .. } = sections[s];
+        reaches.insert(client, end);
+        if start > 0 {
+            let highest = needs.entry(client).or_insert(start);
+            *highest = start.max(*highest);
+        }
+    }
+    Ok(Contents {
+        reaches,
+        needs,
+        blocks: blocks.len(),
+        deleted_ranges,
+    })
+}
+
+/// Whether some blocks of an update wait for each other, or for themselves.
+///
+/// Goes through all sections side by side. A section that reaches a block whose
+/// neighbour is still to come stops there until that neighbour is done.
+fn has_cycle(sections: &[Section], blocks: &[Block], section_of: &HashMap<u64, usize>) -> bool {
+    let mut next: Vec<usize> = sections.iter().map(|s| s.blocks.start).collect();
+    let mut done: Vec<u32> = sections.iter().map(|s| s.start).collect();
+    let mut stopped: BTreeMap<(usize, u32), Vec<usize>> = BTreeMap::new();
+    let mut ready: Vec<usize> = (0..sections.len()).collect();
+    while let Some(s) = ready.pop() {
+        while next[s] < sections[s].blocks.end {
+            let block = &blocks[next[s]];
+            let missing = block
+                .neighbours
+                .iter()
+                .flatten()
+                .find_map(|&(client, clock)| {
+                    let &other = section_of.get(&client)?;
+                    let to_come = done[other]..sections[other].end;
+                    to_come.contains(&clock).then_some((other, clock))
+                });
+            if let Some(neighbour) = missing {
+                stopped.entry(neighbour).or_default().push(s);
+                break;
+            }
+            done[s] = block.end;
+            next[s] += 1;
+        }
+        while let Some((&key, _)) = stopped.range((s, 0)..(s, done[s])).next() {
+            ready.extend(stopped.remove(&key).unwrap_or_default());
+        }
+    }
+    next.iter().zip(sections).any(|(&n, s)| n < s.blocks.end)
 }
 
 pub fn check_state_vector(bytes: &[u8]) -> Result<(), Malformed> {
@@ -84,12 +194,15 @@ pub fn check_state_vector(bytes: &[u8]) -> Result<(), Malformed> {
     input.finish()
 }
 
-/// Moves a clock forward. Empty parts and clocks beyond 32 bits are refused.
+/// Moves a clock forward. Empty parts and clocks beyond the limit are refused.
 fn advance(clock: u32, length: u32) -> Result<u32, Malformed> {
     if length == 0 {
         return Err(Malformed);
     }
-    clock.checked_add(length).ok_or(Malformed)
+    clock
+        .checked_add(length)
+        .filter(|&end| end <= MAX_CLOCK)
+        .ok_or(Malformed)
 }
 
 struct Input<'a>(&'a [u8]);
@@ -130,11 +243,10 @@ impl<'a> Input<'a> {
         self.number(MAX_CLIENT_ID)
     }
 
-    /// Position of one character: who inserted it, and their clock at the time.
-    fn id(&mut self) -> Result<(), Malformed> {
-        self.client()?;
-        self.u32()?;
-        Ok(())
+    fn id(&mut self) -> Result<Id, Malformed> {
+        let client = self.client()?;
+        let clock = self.number(u64::from(MAX_CLOCK) - 1)?;
+        Ok((client, clock as u32))
     }
 
     fn string(&mut self) -> Result<&'a str, Malformed> {
@@ -144,34 +256,36 @@ impl<'a> Input<'a> {
         std::str::from_utf8(text).map_err(|_| Malformed)
     }
 
-    /// Returns the block's length in characters, counted as UTF-16 units.
-    fn block(&mut self) -> Result<u32, Malformed> {
+    /// Returns the block's length in UTF-16 units, and its left and right
+    /// neighbour at the time it was written.
+    fn block(&mut self) -> Result<(u32, [Option<Id>; 2]), Malformed> {
         let info = self.byte()?;
-        match info {
-            GC | SKIP => return self.u32(),
-            _ => {}
+        if info == GC {
+            return Ok((self.u32()?, [None, None]));
         }
+        let mut neighbours = [None, None];
         if info & HAS_ORIGIN != 0 {
-            self.id()?;
+            neighbours[0] = Some(self.id()?);
         }
         if info & HAS_RIGHT_ORIGIN != 0 {
-            self.id()?;
+            neighbours[1] = Some(self.id()?);
         }
-        if info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0 {
+        if neighbours == [None, None] {
             // Without neighbours a block names its parent, which is our text.
             if self.byte()? != 1 || self.string()? != TEXT_NAME {
                 return Err(Malformed);
             }
         }
         // The remaining bit marks an entry in a map, which we never have.
-        match info & !(HAS_ORIGIN | HAS_RIGHT_ORIGIN) {
-            DELETED => self.u32(),
+        let length = match info & !(HAS_ORIGIN | HAS_RIGHT_ORIGIN) {
+            DELETED => self.u32()?,
             STRING => {
                 let units = self.string()?.encode_utf16().count();
-                u32::try_from(units).map_err(|_| Malformed)
+                u32::try_from(units).map_err(|_| Malformed)?
             }
-            _ => Err(Malformed),
-        }
+            _ => return Err(Malformed),
+        };
+        Ok((length, neighbours))
     }
 
     fn finish(self) -> Result<(), Malformed> {

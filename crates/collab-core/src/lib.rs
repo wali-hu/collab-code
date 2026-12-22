@@ -10,6 +10,7 @@ mod engine;
 mod limits;
 mod mirror;
 mod protocol;
+mod waiting;
 mod wire;
 
 pub use engine::{

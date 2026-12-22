@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use yrs::sync::Clock;
@@ -8,11 +8,12 @@ use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{
     Any, ClientID, Doc, GetString, Observable, OffsetKind, Options, Out, ReadTxn, StateVector,
-    Text, TextRef, Transact, Update,
+    Text, TextRef, Transact, Update, WriteTxn,
 };
 
 use crate::mirror::Mirror;
-use crate::wire::{self, MAX_CLIENT_ID, TEXT_NAME};
+use crate::waiting::Waiting;
+use crate::wire::{self, Contents, MAX_CLIENT_ID, TEXT_NAME};
 use crate::{CloseCode, Frame, FrameError, Limits};
 
 /// Marks transactions that undo may revert.
@@ -23,6 +24,10 @@ const UNDO_GROUP_MILLIS: u64 = 500;
 /// beyond its own bytes: it can split two existing blocks, and each split adds
 /// a new header with two neighbour IDs.
 const SPLIT_OVERHEAD_BYTES: usize = 80;
+
+/// Local edits stop at this clock, half of what the format allows. Only a forged
+/// update can bring a clock this far. A new copy with a new client ID can edit.
+const MAX_LOCAL_CLOCK: u32 = 1 << 30;
 
 /// Replaces the text between `from` and `to` with `insert`.
 ///
@@ -109,8 +114,10 @@ pub struct SyncEngine {
     /// Upper limit for the encoded size of the document. Measuring the real
     /// size means encoding everything, so that happens only near the limit.
     state_bytes: usize,
-    /// Upper limit for text that is held back until missing updates arrive.
-    pending_bytes: usize,
+    client_id: u64,
+    /// The state vector: how far this copy has seen each client's edits.
+    known: HashMap<u64, u32>,
+    waiting: Waiting,
 }
 
 impl SyncEngine {
@@ -160,7 +167,9 @@ impl SyncEngine {
             mirror: Mirror::default(),
             observed,
             state_bytes: 0,
-            pending_bytes: 0,
+            client_id,
+            known: HashMap::new(),
+            waiting: Waiting::default(),
         }
     }
 
@@ -176,6 +185,9 @@ impl SyncEngine {
     /// Applies edits made by the local user and returns the update to send.
     pub fn local_edit(&mut self, edits: &[TextEdit]) -> Result<Vec<u8>, EditError> {
         self.mirror.check(edits)?;
+        if self.local_clock_is_used_up() {
+            return Err(EditError::DocumentTooLarge);
+        }
         if self.mirror.utf8_len_after(edits) > self.limits.max_text_bytes {
             return Err(EditError::DocumentTooLarge);
         }
@@ -201,33 +213,97 @@ impl SyncEngine {
         drop(txn);
 
         self.mirror.apply(edits);
-        self.state_bytes += growth;
+        self.note_local_update(&update);
+        // The update lists every deleted range, which can be more than expected
+        // if the text had many authors.
+        self.state_bytes += growth.max(update.len() + 2 * edits.len() * SPLIT_OVERHEAD_BYTES);
         Ok(update)
     }
 
     /// Applies an update from another copy and returns the changes for the editor.
+    ///
+    /// An update that builds on missing edits is kept and changes nothing yet.
     pub fn apply_update(&mut self, update: &[u8]) -> Result<Vec<TextEdit>, ApplyError> {
-        let parts = wire::check_update(update).map_err(|_| ApplyError::InvalidUpdate)?;
-        let decoded = Update::decode_v1(update).map_err(|_| ApplyError::InvalidUpdate)?;
-        let growth = update.len() + parts * SPLIT_OVERHEAD_BYTES;
-        self.check_size_with(update, growth)?;
+        let contents = wire::check_update(update).map_err(|_| ApplyError::InvalidUpdate)?;
+        self.apply_checked(update, contents).map(|r| r.edits)
+    }
 
+    fn apply_checked(&mut self, update: &[u8], contents: Contents) -> Result<Received, ApplyError> {
+        let missing: Vec<(u64, u32)> = contents
+            .needs
+            .iter()
+            .filter(|(client, clock)| self.known.get(client).unwrap_or(&0) < clock)
+            .map(|(&client, &clock)| (client, clock))
+            .collect();
+        if !missing.is_empty() {
+            self.waiting.add(update, contents, &missing);
+            return Ok(Received {
+                waiting: true,
+                ..Received::default()
+            });
+        }
+
+        let mut batch = vec![(update.to_vec(), contents)];
+        batch.extend(self.waiting.take_ready_after(&batch[0].1));
+        let mut size = self.check_size_with(&batch);
+        if size.is_err() {
+            // The queue already counts this update as applied, so start it anew.
+            self.waiting.clear();
+            if batch.len() > 1 {
+                batch.truncate(1);
+                size = self.check_size_with(&batch);
+            }
+        }
+        let growth = size?;
+        let edits = self.integrate(&batch)?;
+        self.state_bytes += growth;
+        Ok(Received {
+            edits,
+            ..Received::default()
+        })
+    }
+
+    /// Gives yrs updates that have passed all checks, in one transaction.
+    fn integrate(&mut self, batch: &[(Vec<u8>, Contents)]) -> Result<Vec<TextEdit>, ApplyError> {
+        let decoded = decode_all(batch)?;
         self.clear_observed();
         let mut txn = self.doc.transact_mut();
-        let result = txn.apply_update(decoded);
+        let mut result = Ok(());
+        for update in decoded {
+            result = result.and(txn.apply_update(update));
+        }
+        // Neither can happen after the checks in `wire`: yrs refusing an update
+        // or holding part of it back. This is a second barrier.
+        let held_back = txn.prune_pending().is_some();
         drop(txn);
-
-        self.state_bytes += growth;
-        self.pending_bytes = if self.doc.transact().has_missing_updates() {
-            self.pending_bytes + update.len()
-        } else {
-            0
-        };
         let edits = self.take_edits();
-        // yrs fails here only if a block's parent is not a text. The check
-        // above allows no other parent, so this is a second barrier.
-        result.map_err(|_| ApplyError::InvalidUpdate)?;
+        if held_back || result.is_err() {
+            let actual = self.doc.transact().state_vector();
+            self.known = actual.iter().map(|(c, &n)| (c.get(), n)).collect();
+            return Err(ApplyError::InvalidUpdate);
+        }
+        for (_, contents) in batch {
+            self.note_reached(contents);
+        }
         Ok(edits)
+    }
+
+    fn note_reached(&mut self, contents: &Contents) {
+        for (&client, &clock) in &contents.reaches {
+            let known = self.known.entry(client).or_default();
+            *known = clock.max(*known);
+        }
+    }
+
+    fn note_local_update(&mut self, update: &[u8]) {
+        match wire::check_update(update) {
+            Ok(contents) => self.note_reached(&contents),
+            Err(_) => debug_assert!(false, "local edits only produce valid updates"),
+        }
+    }
+
+    fn local_clock_is_used_up(&self) -> bool {
+        self.known.get(&self.client_id) > Some(&MAX_LOCAL_CLOCK)
     }
 
     /// Handles one incoming binary frame.
@@ -243,10 +319,16 @@ impl SyncEngine {
                     ..Received::default()
                 })
             }
-            Frame::SyncReply { update, .. } | Frame::Update { update, .. } => Ok(Received {
-                edits: self.apply_update(&update)?,
-                ..Received::default()
-            }),
+            Frame::SyncReply { update, .. } | Frame::Update { update, .. } => {
+                let contents =
+                    wire::check_update(&update).map_err(|_| ApplyError::InvalidUpdate)?;
+                if contents.blocks > self.limits.max_frame_blocks
+                    || contents.reaches.len() > self.limits.max_frame_clients
+                {
+                    return Err(ApplyError::DocumentTooLarge.into());
+                }
+                Ok(self.apply_checked(&update, contents)?)
+            }
             Frame::Ack { seq } => Ok(Received {
                 acked: Some(seq),
                 ..Received::default()
@@ -269,6 +351,9 @@ impl SyncEngine {
 
     fn change_history(&mut self, action: fn(&mut UndoManager<()>) -> bool) -> Option<LocalChange> {
         const KEY: &str = "history";
+        if self.local_clock_is_used_up() {
+            return None;
+        }
         let updates = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&updates);
         // Fails only while a transaction is open, and none is.
@@ -289,6 +374,7 @@ impl SyncEngine {
             return None;
         }
         let update = yrs::merge_updates_v1(&updates).ok()?;
+        self.note_local_update(&update);
         self.state_bytes += update.len() + (1 + edits.len()) * 2 * SPLIT_OVERHEAD_BYTES;
         Some(LocalChange { update, edits })
     }
@@ -338,18 +424,27 @@ impl SyncEngine {
         self.state_bytes + growth <= self.limits.max_state_bytes
     }
 
-    /// Refuses an update that would make the document too large.
-    fn check_size_with(&mut self, update: &[u8], growth: usize) -> Result<(), ApplyError> {
-        let text_bytes = self.mirror.utf8_len() + self.pending_bytes + update.len();
-        if text_bytes <= self.limits.max_text_bytes && self.state_has_room_for(growth) {
-            return Ok(());
+    /// Refuses updates that would make the document too large. Returns an upper
+    /// limit for how much they add to the encoded state.
+    fn check_size_with(&mut self, batch: &[(Vec<u8>, Contents)]) -> Result<usize, ApplyError> {
+        let bytes: usize = batch.iter().map(|(update, _)| update.len()).sum();
+        let parts: usize = batch
+            .iter()
+            .map(|(_, contents)| contents.blocks + contents.deleted_ranges)
+            .sum();
+        let growth = bytes + parts * SPLIT_OVERHEAD_BYTES;
+        if self.mirror.utf8_len() + bytes <= self.limits.max_text_bytes
+            && self.state_has_room_for(growth)
+        {
+            return Ok(growth);
         }
-        // Close to a limit: try the update on a copy and measure the result.
+        // Close to a limit: try the updates on a copy and measure the result.
+        let current = Update::decode_v1(&self.encoded_state());
+        let current = current.map_err(|_| ApplyError::InvalidUpdate)?;
         let (copy, text) = new_document(MAX_CLIENT_ID);
         let mut txn = copy.transact_mut();
-        for bytes in [&self.encoded_state()[..], update] {
-            let decoded = Update::decode_v1(bytes).map_err(|_| ApplyError::InvalidUpdate)?;
-            txn.apply_update(decoded)
+        for update in std::iter::once(current).chain(decode_all(batch)?) {
+            txn.apply_update(update)
                 .map_err(|_| ApplyError::InvalidUpdate)?;
         }
         drop(txn);
@@ -360,8 +455,15 @@ impl SyncEngine {
         {
             return Err(ApplyError::DocumentTooLarge);
         }
-        Ok(())
+        Ok(growth)
     }
+}
+
+fn decode_all(batch: &[(Vec<u8>, Contents)]) -> Result<Vec<Update>, ApplyError> {
+    batch
+        .iter()
+        .map(|(update, _)| Update::decode_v1(update).map_err(|_| ApplyError::InvalidUpdate))
+        .collect()
 }
 
 /// Index of the first copy whose text differs from the first one, if any.
