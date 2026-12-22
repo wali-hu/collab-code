@@ -107,6 +107,7 @@ Redis pub/sub does not store messages, so a disconnected instance misses them. T
 
 - **Opening a room:** subscribe to Redis first, buffer incoming messages, load from Postgres, then apply the buffer. Loading first would leave a gap.
 - **Repair:** every 10 seconds, and after every Redis reconnect, each instance publishes its state vector (a compact summary of what it has). Instances that hold more reply with the difference.
+- **Edits that arrive too early:** if a message was lost, a later edit may build on text the instance does not have. `collab-core` keeps such an edit in a small queue and reports it as waiting. The server does not acknowledge a waiting edit and answers with `SYNC_REQUEST`. When the gap closes, it saves and sends everything that became part of the document, not only the edit that closed the gap.
 - **Durability:** Postgres is the source of truth. Redis can be wiped without losing document data; users would only have to log in again.
 - **Unacknowledged edits:** if an instance crashes before saving, the author's browser still holds the edit and sends it again on reconnect.
 
@@ -195,7 +196,9 @@ Five details that would cause bugs if missed:
 
 **Checking updates before yrs sees them.** With yrs 0.28.2, a client ID of 2^53 or more panics in debug builds. In release builds it is silently cut down to another client's ID, so an update can delete someone else's text (**Measured**). Open upstream reports also describe use-after-free and very large allocations (**Documented**). Catching panics would not help with any of these in production.
 
-Our documents contain one plain text and nothing else, so `collab-core` accepts only the part of the format that honest clients use: text, deletions and gaps in that one text. Embedded objects, formatting, maps, nested types, other shared texts, oversized IDs, overflowing clocks and unexpected trailing bytes are refused as malformed (4400). Lengths claimed by the sender are never trusted.
+Our documents contain one plain text and nothing else, so `collab-core` accepts only the part of the format that honest clients use: text and deletions in that one text. Embedded objects, formatting, maps, nested types, other shared texts, gaps, oversized IDs, clocks above 2^31 - 1, blocks that wait for each other and unexpected trailing bytes are refused as malformed (4400). Lengths claimed by the sender are never trusted.
+
+**Edits that build on missing edits never reach yrs.** yrs would store them inside the document. There, hostile ones could hide 15 MB of text from the size limits, leave visible edits out of sync replies, and overflow the stack (**Measured**). `collab-core` works out what each update needs and keeps incomplete ones in its own queue of at most 4 MiB and 10,000 parts. When the queue is full it is emptied. That is safe because the state vector never claims these edits, so the next repair brings them again.
 
 ### 3.4 Rendering and hydration
 
@@ -346,6 +349,8 @@ Reconnect delay starts at 0.5 s and doubles up to 15 s, with random jitter so cl
 | Incoming frame | 1 MiB |
 | Document text | 512 KiB (UTF-8) |
 | Stored document state, including deleted text | 8 MiB |
+| Text blocks in one incoming frame (proposed in Phase 3) | 10,000 |
+| Authors in one incoming frame (proposed in Phase 3) | 1,000 |
 | Connections per room | 150 |
 | Outgoing queue per connection | 256 messages or 4 MiB |
 | Incoming messages per connection | 60 per second, burst 120 |
@@ -355,6 +360,8 @@ A CRDT update cannot be removed once applied, so size is checked **before** appl
 
 1. **Quick check:** if current size plus incoming payload fits, apply it.
 2. **Exact check:** otherwise, apply it to a temporary copy, measure the result, and accept or reject it.
+
+The block and author limits exist because yrs needs much more time for many small blocks at one position than their size suggests. A frame above them closes the connection with 4409. They do not apply to what a browser receives from the server.
 
 The second step is needed because every update carries a few bytes besides its text. The quick check alone would reject a document of exactly 512 KiB, which R9 allows.
 
@@ -905,5 +912,8 @@ Each phase follows the same steps: failing tests, build, adversarial checks, ind
 | Oracle signup may fail, or the VM may be reclaimed | Plan B, plus rebuild steps in the README |
 | WASM may exceed 650 KB | Measure in Phase 5 and split the room page if needed |
 | Latency targets are estimates | Measure in Phase 7 and publish the real numbers |
+| yrs is slow with many blocks at one position: a hostile 35 kB frame with 5,000 blocks took about 4 s, and slow frames can be repeated | Phase 4: do document work outside the async threads and give each connection a time budget |
+| One edit with 10,000 separate changes, such as "replace all", takes about 3 s | Phase 5: measure in the browser, and split or limit such edits |
+| A sync reply always lists every deleted range, so with hundreds of thousands of them an honest client could exceed 1 MiB | Phase 4: lower the state limit or send the reply in parts |
 | Leptos is pre-1.0 and yrs is 0.x | Exact pins; upgrades are separate changes |
 | The development machine has 6 cores and 11 GB RAM, shared with the Lean jobs | Shared lock for heavy work; full load test only when the machine is idle |
