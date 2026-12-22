@@ -284,6 +284,49 @@ mod properties {
             })
     }
 
+    fn many_authors() -> impl Strategy<Value = Vec<u8>> {
+        const LIMIT: u32 = i32::MAX as u32;
+        let clock = prop_oneof![
+            8 => 0_u32..6,
+            1 => LIMIT - 3..LIMIT + 3,
+            1 => u32::MAX - 3..u32::MAX,
+        ];
+        let blocks = prop_oneof![
+            9 => attack(&[1, 2, 7, 8, 9], 14, false).prop_map(|attack| attack.blocks),
+            1 => Just(vec![(vec![10, 2], 2)]),
+            1 => Just(vec![(block(1, None, Some((1, 0)), &number(LIMIT.into())), LIMIT)]),
+        ];
+        let sections = prop::collection::btree_map(7_u64..10, (clock, blocks), 1..4);
+        let deletes = prop::option::of((0_u64..10, 0_u64..9, 1_u64..4));
+        (sections, deletes).prop_map(|(sections, delete)| {
+            let count = number(sections.len() as u64);
+            let sections = sections.into_iter().flat_map(|(client, (clock, blocks))| {
+                let head = [blocks.len() as u64, client, clock.into()].map(number);
+                let blocks = blocks.into_iter().flat_map(|(bytes, _)| bytes);
+                head.concat().into_iter().chain(blocks).collect::<Vec<_>>()
+            });
+            let deletes = update(0, 0, &[], delete.as_slice());
+            [count, sections.collect(), deletes[1..].to_vec()].concat()
+        })
+    }
+
+    /// The state vector as sorted `(client, clock)` pairs.
+    fn clocks(copy: &SyncEngine) -> Vec<(u64, u64)> {
+        let mut numbers = Vec::new();
+        let (mut value, mut shift) = (0, 0);
+        for byte in copy.state_vector() {
+            value |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                numbers.push(value);
+                (value, shift) = (0, 0);
+            }
+        }
+        let mut pairs: Vec<_> = numbers[1..].chunks(2).map(|p| (p[0], p[1])).collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
     /// Mixes attacks with honest edits and checks the room after every step.
     fn run(attacks: Vec<Vec<u8>>) -> Result<SyncEngine, TestCaseError> {
         let (mut room, mut honest) = (engine(1), engine(2));
@@ -293,8 +336,14 @@ mod properties {
         for attack in attacks {
             let honest_edit = honest.local_edit(&[edit(0, 0, "h")]).unwrap();
             for update in [attack, honest_edit] {
-                let edits = room.apply_update(&update).unwrap();
-                editor = apply_like_editor(&editor, &edits);
+                let before = room.state_vector();
+                match room.apply_update(&update) {
+                    Ok(edits) => editor = apply_like_editor(&editor, &edits),
+                    Err(error) => {
+                        prop_assert_eq!(error, ApplyError::InvalidUpdate);
+                        prop_assert_eq!(&before, &room.state_vector());
+                    }
+                }
                 prop_assert_eq!(&editor, &room.text());
             }
         }
@@ -313,6 +362,20 @@ mod properties {
         ) {
             let mut room = run(attacks.iter().map(|a| a.encode(a.clock)).collect())?;
             room.local_edit(&[edit(0, 0, "still works")]).unwrap();
+        }
+
+        /// Several authors per update, blocks that wait for each other, gaps and
+        /// clocks next to the limits. Whatever a room accepts, it also shares.
+        #[test]
+        fn a_room_shares_everything_it_accepts(
+            updates in prop::collection::vec(many_authors(), 1..10),
+        ) {
+            let mut room = run(updates)?;
+            let request = Frame::SyncRequest { state_vector: vec![0] }.encode();
+            let reply = room.receive(&request).unwrap().reply.unwrap();
+            let mut newcomer = engine(3);
+            prop_assert!(!newcomer.receive(&reply).unwrap().waiting);
+            prop_assert_eq!(clocks(&newcomer), clocks(&room));
         }
 
         /// With new operation IDs and neighbours that are next to each other,

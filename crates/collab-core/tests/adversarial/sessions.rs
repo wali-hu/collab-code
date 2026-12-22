@@ -115,12 +115,32 @@ fn session(seed: u64) {
     assert_eq!(first_divergence(&copies), None);
 }
 
-#[wasm_bindgen_test(unsupported = test)]
-fn random_sessions_converge() {
-    let seeds = if cfg!(target_arch = "wasm32") { 3 } else { 60 };
+fn sessions(part: u64) {
+    let seeds = if cfg!(target_arch = "wasm32") { 1 } else { 15 };
     for seed in 0..seeds {
-        session(seed);
+        session(seed * 4 + part);
     }
+}
+
+// In parts, so that they run in parallel.
+#[wasm_bindgen_test(unsupported = test)]
+fn random_sessions_converge_1() {
+    sessions(0);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn random_sessions_converge_2() {
+    sessions(1);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn random_sessions_converge_3() {
+    sessions(2);
+}
+
+#[wasm_bindgen_test(unsupported = test)]
+fn random_sessions_converge_4() {
+    sessions(3);
 }
 
 /// Redis can lose a message between two servers. The later edit then arrives

@@ -8,5 +8,6 @@
 mod common;
 mod hostile_updates;
 mod limits;
+mod review_findings;
 mod sessions;
 mod wire;

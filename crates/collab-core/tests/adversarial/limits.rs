@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use collab_core::{ApplyError, ClientMessage, Frame, FrameError, Limits, ReceiveError, SyncEngine};
+use collab_core::{ClientMessage, Frame, FrameError, Limits, ReceiveError, SyncEngine};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use crate::common::{edit, engine};
@@ -40,18 +40,24 @@ fn held_back_text_cannot_be_used_to_pass_the_limit() {
     assert!(room.text().len() <= 1_000, "{} bytes", room.text().len());
 }
 
+/// Waiting updates are not part of the document yet, so they are not refused.
+/// Once they can be applied, the state limit has to hold.
 #[wasm_bindgen_test(unsupported = test)]
-fn held_back_data_counts_towards_the_state_limit() {
+fn held_back_data_cannot_be_used_to_pass_the_state_limit() {
     let mut attacker = engine(9);
-    attacker.local_edit(&[edit(0, 0, "never sent")]).unwrap();
+    let first = attacker.local_edit(&[edit(0, 0, "x")]).unwrap();
     let mut room = small(1, 1 << 20, 10_000);
-    let refused = (0..200).any(|_| {
+    for _ in 0..200 {
         let update = attacker
             .local_edit(&[edit(1, 1, &"y".repeat(100))])
             .unwrap();
-        room.apply_update(&update) == Err(ApplyError::DocumentTooLarge)
-    });
-    assert!(refused, "10 kB limit accepted 20 kB of waiting data");
+        assert_eq!(room.apply_update(&update), Ok(vec![]));
+    }
+    room.apply_update(&first).unwrap();
+    let state_vector = vec![0];
+    let request = Frame::SyncRequest { state_vector }.encode();
+    let state = room.receive(&request).unwrap().reply.unwrap();
+    assert!(state.len() <= 10_000 + 5, "{} bytes", state.len());
 }
 
 /// Deleting and typing at the limit must keep working for honest users.

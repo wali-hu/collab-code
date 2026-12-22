@@ -54,6 +54,9 @@ pub struct Received {
     pub edits: Vec<TextEdit>,
     /// Set when the other side confirmed that edits up to this number are saved.
     pub acked: Option<u32>,
+    /// The update builds on edits this copy does not have. It is kept and applied
+    /// when they arrive. Until then it must not be confirmed as saved.
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
