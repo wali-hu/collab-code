@@ -157,7 +157,8 @@ mod tests {
             add(&mut waiting, &large, &[(1, i + 1)], (2, i));
             assert!(waiting.bytes <= MAX_BYTES);
         }
+        // An update that can never fit does not push out the others.
         waiting.add(b"many", contents(&[(1, 1)], (2, 1), MAX_PARTS), &[(1, 1)]);
-        assert!(waiting.updates.is_empty());
+        assert!(!waiting.updates.is_empty());
     }
 }

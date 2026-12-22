@@ -1,7 +1,7 @@
 use collab_core::{ApplyError, CloseCode, Frame, SyncEngine, first_divergence};
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use crate::common::{apply_like_editor, edit, engine};
+use crate::common::{apply_like_editor, edit, engine, js_len};
 use crate::wire::{block, number, string, text_block, update};
 
 const TOO_BIG_ID: u64 = 1 << 53;
@@ -254,7 +254,7 @@ mod properties {
         let ids = move || prop::sample::select(authors);
         let neighbour = move || prop::option::of((ids(), 0..length));
         let one_block =
-            (neighbour(), neighbour(), 0_usize..7).prop_map(move |(left, right, kind)| {
+            (neighbour(), neighbour(), 0_usize..6).prop_map(move |(left, right, kind)| {
                 let right = match left {
                     _ if !adjacent => right,
                     None => Some((1, 0)),
@@ -262,7 +262,6 @@ mod properties {
                 };
                 match kind {
                     5 => (block(1, left, right, &[2]), 2),
-                    6 => (vec![0, 3], 3),
                     text => {
                         let length = TEXTS[text].encode_utf16().count() as u32;
                         (text_block(left, right, TEXTS[text]), length)
@@ -294,6 +293,7 @@ mod properties {
         let blocks = prop_oneof![
             9 => attack(&[1, 2, 7, 8, 9], 14, false).prop_map(|attack| attack.blocks),
             1 => Just(vec![(vec![10, 2], 2)]),
+            1 => Just(vec![(vec![0, 1], 1)]),
             1 => Just(vec![(block(1, None, Some((1, 0)), &number(LIMIT.into())), LIMIT)]),
         ];
         let sections = prop::collection::btree_map(7_u64..10, (clock, blocks), 1..4);
@@ -376,6 +376,8 @@ mod properties {
             let mut newcomer = engine(3);
             prop_assert!(!newcomer.receive(&reply).unwrap().waiting);
             prop_assert_eq!(clocks(&newcomer), clocks(&room));
+            // The order may differ (section 7), but no text may be missing.
+            prop_assert_eq!(js_len(&newcomer.text()), js_len(&room.text()));
         }
 
         /// With new operation IDs and neighbours that are next to each other,

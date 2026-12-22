@@ -296,3 +296,21 @@ impl<'a> Input<'a> {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_that_wait_for_each_other_are_refused_before_yrs_sees_them() {
+        // Clients 8 and 9, each with an "x" to the right of `left`.
+        let update = |left_of_8: [u8; 2], left_of_9: [u8; 2]| {
+            let block = |client, [c, n]: [u8; 2]| [1, client, 0, 0x84, c, n, 1, b'x'];
+            let bytes = [&[2][..], &block(8, left_of_8), &block(9, left_of_9), &[0]].concat();
+            check_update(&bytes).map(|contents| contents.needs)
+        };
+        assert_eq!(update([9, 0], [8, 0]), Err(Malformed));
+        assert_eq!(update([8, 0], [1, 0]), Err(Malformed));
+        assert_eq!(update([9, 0], [1, 4]), Ok(HashMap::from([(1, 5)])));
+    }
+}

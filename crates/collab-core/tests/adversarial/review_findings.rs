@@ -250,3 +250,83 @@ fn a_browser_can_open_a_document_larger_than_one_client_frame() {
     sync(&mut browser, &mut server);
     assert!(browser.text() == server.text());
 }
+
+/// yrs shows text that continues a garbage block, but leaves it out when the
+/// document is loaded again, so the size check did not see it either.
+#[wasm_bindgen_test(unsupported = test)]
+fn garbage_blocks_cannot_hide_text() {
+    let mut room = room();
+    let garbage = update(9, 0, &[vec![0, 1]], &[]);
+    assert_eq!(room.apply_update(&garbage), Err(ApplyError::InvalidUpdate));
+    room.apply_update(&update(9, 0, &[text_block(None, None, "xyz")], &[]))
+        .unwrap();
+    let mut newcomer = engine(2);
+    sync(&mut newcomer, &mut room);
+    assert_eq!(newcomer.text(), room.text());
+}
+
+/// Small deleted blocks split the text into pieces. The size check used to
+/// measure a copy in which these pieces were joined again.
+#[wasm_bindgen_test(unsupported = test)]
+fn split_text_counts_towards_the_state_limit() {
+    use collab_core::Limits;
+    use std::sync::Arc;
+    const LIMIT: usize = 32_768;
+    let limits = Limits {
+        max_state_bytes: LIMIT,
+        ..Limits::default()
+    };
+    let mut room = SyncEngine::with_limits(1, Arc::new(|| 0_u64), limits);
+    room.local_edit(&[edit(0, 0, &"a".repeat(25_000))]).unwrap();
+    for i in 0..2_000 {
+        let blocks: Vec<_> = (0..10)
+            .map(|k| block(1, Some((1, (i * 10 + k) * 2 % 24_999)), None, &[1]))
+            .collect();
+        if room
+            .apply_update(&update(9, u64::from(i) * 10, &blocks, &[]))
+            .is_err()
+        {
+            break;
+        }
+    }
+    let state_vector = vec![0];
+    let request = Frame::SyncRequest { state_vector }.encode();
+    let state = room.receive(&request).unwrap().reply.unwrap();
+    assert!(state.len() <= LIMIT + 5, "{} bytes", state.len());
+}
+
+/// After a refused update, the queue must not believe that it was applied.
+#[wasm_bindgen_test(unsupported = test)]
+fn a_refused_update_releases_nothing() {
+    use collab_core::Limits;
+    use std::sync::Arc;
+    let limits = Limits {
+        max_text_bytes: 100,
+        ..Limits::default()
+    };
+    let mut room = SyncEngine::with_limits(1, Arc::new(|| 0_u64), limits);
+    let waits_for_both = text_block(Some((9, 199)), Some((8, 0)), "w");
+    let waits_for_both = update(7, 0, &[waits_for_both], &[]);
+    assert_eq!(room.apply_update(&waits_for_both), Ok(vec![]));
+    let too_large = update(9, 0, &[text_block(None, None, &"y".repeat(200))], &[]);
+    assert_eq!(
+        room.apply_update(&too_large),
+        Err(ApplyError::DocumentTooLarge)
+    );
+    let honest = update(8, 0, &[text_block(None, None, "ok")], &[]);
+    assert_eq!(room.apply_update(&honest), Ok(vec![edit(0, 0, "ok")]));
+}
+
+/// Needs a reused client ID. The engine's own edits then close the gap.
+#[wasm_bindgen_test(unsupported = test)]
+fn updates_that_wait_for_local_edits_are_not_stuck() {
+    let mut other = engine(9);
+    let mut copy = engine(1);
+    let early = update(9, 0, &[text_block(Some((1, 2)), None, "!")], &[]);
+    copy.apply_update(&early).unwrap();
+    copy.local_edit(&[edit(0, 0, "abc")]).unwrap();
+    sync(&mut other, &mut copy);
+    other.apply_update(&early).unwrap();
+    sync(&mut copy, &mut other);
+    assert_eq!((copy.text(), other.text()), ("abc!".into(), "abc!".into()));
+}
