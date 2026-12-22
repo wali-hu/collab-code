@@ -361,9 +361,9 @@ A CRDT update cannot be removed once applied, so size is checked **before** appl
 1. **Quick check:** if current size plus incoming payload fits, apply it.
 2. **Exact check:** otherwise, apply it to a temporary copy, measure the result, and accept or reject it.
 
-The block and author limits exist because yrs needs much more time for many small blocks at one position than their size suggests. A frame above them closes the connection with 4409. They do not apply to what a browser receives from the server.
-
 The second step is needed because every update carries a few bytes besides its text. The quick check alone would reject a document of exactly 512 KiB, which R9 allows.
+
+The block and author limits exist because yrs needs much more time for many small blocks at one position than their size suggests. A frame above them closes the connection with 4409. They do not apply to what a browser receives from the server.
 
 ---
 
