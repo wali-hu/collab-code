@@ -196,7 +196,7 @@ Five details that would cause bugs if missed:
 
 **Checking updates before yrs sees them.** With yrs 0.28.2, a client ID of 2^53 or more panics in debug builds. In release builds it is silently cut down to another client's ID, so an update can delete someone else's text (**Measured**). Open upstream reports also describe use-after-free and very large allocations (**Documented**). Catching panics would not help with any of these in production.
 
-Our documents contain one plain text and nothing else, so `collab-core` accepts only the part of the format that honest clients use: text and deletions in that one text. Embedded objects, formatting, maps, nested types, other shared texts, gaps, oversized IDs, clocks above 2^31 - 1, blocks that wait for each other and unexpected trailing bytes are refused as malformed (4400). Lengths claimed by the sender are never trusted.
+Our documents contain one plain text and nothing else, so `collab-core` accepts only the part of the format that honest clients use: text and deletions in that one text. Embedded objects, formatting, maps, nested types, other shared texts, gaps, garbage blocks, oversized IDs, clocks above 2^31 - 1, blocks that wait for each other and unexpected trailing bytes are refused as malformed (4400). Lengths claimed by the sender are never trusted.
 
 **Edits that build on missing edits never reach yrs.** yrs would store them inside the document. There, hostile ones could hide 15 MB of text from the size limits, leave visible edits out of sync replies, and overflow the stack (**Measured**). `collab-core` works out what each update needs and keeps incomplete ones in its own queue of at most 4 MiB and 10,000 parts. When the queue is full it is emptied. That is safe because the state vector never claims these edits, so the next repair brings them again.
 
@@ -363,7 +363,7 @@ A CRDT update cannot be removed once applied, so size is checked **before** appl
 
 The second step is needed because every update carries a few bytes besides its text. The quick check alone would reject a document of exactly 512 KiB, which R9 allows.
 
-The block and author limits exist because yrs needs much more time for many small blocks at one position than their size suggests. A frame above them closes the connection with 4409. They do not apply to what a browser receives from the server.
+The block and author limits exist because yrs needs much more time for many small blocks at one position than their size suggests. A frame above them closes the connection with 4409. They do not apply to what a browser receives from the server. An honest user can reach them only with more than 10,000 separate changes in one frame, for example by replacing 10,001 matches at once or by making that many scattered edits offline. The reload after 4409 would lose that work, so the browser must split such changes into several frames (Phase 5).
 
 ---
 
