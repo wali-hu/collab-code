@@ -1,0 +1,45 @@
+name: Sandbox probe
+
+# Checks on real x86-64 and arm64 machines that Docker, with and without
+# gVisor, enforces the limits in docs/SPEC.md, section 6.3.
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/sandbox-probe.sh
+      - .github/workflows/sandbox-probe.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.runtime }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        runtime: [runc, runsc]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install gVisor
+        if: matrix.runtime == 'runsc'
+        run: |
+          url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+          cd "$(mktemp -d)"
+          curl -fsSL --remote-name-all "$url"/{runsc,runsc.sha512,containerd-shim-runsc-v1,containerd-shim-runsc-v1.sha512}
+          sha512sum -c runsc.sha512 containerd-shim-runsc-v1.sha512
+          sudo install -m 755 runsc containerd-shim-runsc-v1 /usr/local/bin
+          sudo runsc install
+          sudo systemctl restart docker
+          runsc --version
+      - name: Pull images
+        run: |
+          docker pull -q python:3.14-alpine &
+          docker pull -q node:24-alpine &
+          docker pull -q rust:1.96-alpine &
+          wait
+      - run: scripts/sandbox-probe.sh ${{ matrix.runtime }}
