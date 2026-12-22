@@ -1,5 +1,3 @@
-#![expect(unused_variables, reason = "not implemented yet")]
-
 use serde::Deserialize;
 
 /// WebSocket close codes this crate can ask for (docs/SPEC.md, section 5.4).
@@ -24,14 +22,59 @@ pub enum Frame {
     Ack { seq: u32 },
 }
 
+const SYNC_REQUEST: u8 = 0x01;
+const SYNC_REPLY: u8 = 0x02;
+const UPDATE: u8 = 0x03;
+const ACK: u8 = 0x04;
+
 impl Frame {
     pub fn encode(&self) -> Vec<u8> {
-        todo!("encode frame")
+        let (kind, seq, payload): (u8, Option<u32>, &[u8]) = match self {
+            Self::SyncRequest { state_vector } => (SYNC_REQUEST, None, state_vector),
+            Self::SyncReply { seq, update } => (SYNC_REPLY, Some(*seq), update),
+            Self::Update { seq, update } => (UPDATE, Some(*seq), update),
+            Self::Ack { seq } => (ACK, Some(*seq), &[]),
+        };
+        let mut bytes = Vec::with_capacity(5 + payload.len());
+        bytes.push(kind);
+        if let Some(seq) = seq {
+            bytes.extend(seq.to_le_bytes());
+        }
+        bytes.extend(payload);
+        bytes
     }
 
     /// Splits a frame into its parts. Payloads are not checked here.
     pub fn decode(bytes: &[u8], max_bytes: usize) -> Result<Self, FrameError> {
-        todo!("decode frame")
+        if bytes.len() > max_bytes {
+            return Err(FrameError::TooLarge {
+                actual: bytes.len(),
+                max: max_bytes,
+            });
+        }
+        let (&kind, rest) = bytes.split_first().ok_or(FrameError::Empty)?;
+        if kind == SYNC_REQUEST {
+            return Ok(Self::SyncRequest {
+                state_vector: rest.to_vec(),
+            });
+        }
+        if !matches!(kind, SYNC_REPLY | UPDATE | ACK) {
+            return Err(FrameError::UnknownType(kind));
+        }
+        let (seq, payload) = rest.split_first_chunk().ok_or(FrameError::Truncated)?;
+        let seq = u32::from_le_bytes(*seq);
+        match kind {
+            SYNC_REPLY => Ok(Self::SyncReply {
+                seq,
+                update: payload.to_vec(),
+            }),
+            UPDATE => Ok(Self::Update {
+                seq,
+                update: payload.to_vec(),
+            }),
+            _ if payload.is_empty() => Ok(Self::Ack { seq }),
+            _ => Err(FrameError::TrailingData),
+        }
     }
 }
 
@@ -43,13 +86,20 @@ pub enum FrameError {
     UnknownType(u8),
     #[error("frame ends too early")]
     Truncated,
+    #[error("frame has unexpected data at the end")]
+    TrailingData,
     #[error("frame has {actual} bytes, the limit is {max}")]
     TooLarge { actual: usize, max: usize },
 }
 
 impl FrameError {
     pub fn close_code(&self) -> CloseCode {
-        todo!("close code for frame error")
+        match self {
+            Self::TooLarge { .. } => CloseCode::FrameTooLarge,
+            Self::Empty | Self::UnknownType(_) | Self::Truncated | Self::TrailingData => {
+                CloseCode::Malformed
+            }
+        }
     }
 }
 
@@ -63,7 +113,7 @@ pub enum ClientMessage {
 
 impl ClientMessage {
     pub fn parse(json: &str) -> Result<Self, MessageError> {
-        todo!("parse client message")
+        serde_json::from_str(json).map_err(|error| MessageError(error.to_string()))
     }
 }
 
@@ -73,6 +123,6 @@ pub struct MessageError(pub String);
 
 impl MessageError {
     pub fn close_code(&self) -> CloseCode {
-        todo!("close code for message error")
+        CloseCode::Malformed
     }
 }

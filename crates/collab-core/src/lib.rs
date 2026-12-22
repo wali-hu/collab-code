@@ -8,7 +8,9 @@
 
 mod engine;
 mod limits;
+mod mirror;
 mod protocol;
+mod wire;
 
 pub use engine::{
     ApplyError, EditError, LocalChange, ReceiveError, Received, SyncEngine, TextEdit,

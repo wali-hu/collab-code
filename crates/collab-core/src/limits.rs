@@ -9,6 +9,19 @@ pub struct Limits {
     pub max_state_bytes: usize,
 }
 
+impl Limits {
+    /// Limits for a browser. The server may send a whole document in one frame,
+    /// so incoming frames can be larger than those the server accepts.
+    pub fn for_browser() -> Self {
+        let limits = Self::default();
+        Self {
+            // One type byte and a four-byte number come before the document.
+            max_frame_bytes: limits.max_state_bytes + 5,
+            ..limits
+        }
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {

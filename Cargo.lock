@@ -146,6 +146,7 @@ dependencies = [
  "fastrand",
  "proptest",
  "serde",
+ "serde_json",
  "thiserror",
  "wasm-bindgen-test",
  "yrs",

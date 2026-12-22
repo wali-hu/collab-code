@@ -191,7 +191,11 @@ Five details that would cause bugs if missed:
 2. **Line endings must not be rewritten.** CodeMirror normalizes `\r\n` by default, which would shift offsets. The shim fixes the line separator to `\n`, so `\r` stays an ordinary character.
 3. **Undo comes from yrs, not CodeMirror.** CodeMirror's own history could undo other people's edits.
 4. **The server must not be built with `panic = "abort"`.** A bug triggered by a hostile update should end one room task, not the whole process.
-5. **yrs can panic on hostile input.** Version 0.28.2 panics while decoding an update or state vector that contains a client ID of 2^53 or more (**Measured**, found by the R8 fuzz test). `collab-core` must turn this into an ordinary "malformed" error, because a room task that dies also interrupts everyone else in that room.
+5. **yrs does not defend itself against hostile input.** All bytes are checked before yrs decodes them (see below).
+
+**Checking updates before yrs sees them.** With yrs 0.28.2, a client ID of 2^53 or more panics in debug builds. In release builds it is silently cut down to another client's ID, so an update can delete someone else's text (**Measured**). Open upstream reports also describe use-after-free and very large allocations (**Documented**). Catching panics would not help with any of these in production.
+
+Our documents contain one plain text and nothing else, so `collab-core` accepts only the part of the format that honest clients use: text, deletions and gaps in that one text. Embedded objects, formatting, maps, nested types, other shared texts, oversized IDs, overflowing clocks and unexpected trailing bytes are refused as malformed (4400). Lengths claimed by the sender are never trusted.
 
 ### 3.4 Rendering and hydration
 
@@ -447,7 +451,7 @@ The submitted code is hostile. It will try to reach the network, read secrets, u
 
 GitHub login requests **no scopes**, so it can read only the public profile. The access token is used once and then dropped.
 
-**Accepted risk:** someone with edit access and a modified client could forge CRDT operation IDs and make copies of that room's document disagree. They could already delete all the text, so this gains them little. Other rooms are unaffected, and version history provides recovery.
+**Accepted risk:** someone with edit access and a modified client can make copies of that room's document disagree. They can reuse operation IDs, place text between characters that are not neighbours, or refer to edits that never arrive. They can also split an emoji, which turns it into `�` for everyone. They could already delete all the text, so this gains them little. Other rooms are unaffected, and version history provides recovery.
 
 ---
 
