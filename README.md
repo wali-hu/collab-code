@@ -4,7 +4,7 @@ A real-time collaborative code editor. Several people open the same link, edit t
 
 All application logic is Rust, with a thin JS wrapper around CodeMirror.
 
-> **Status: early development.** The specification is approved, and the tests for the sync core are being written before its code. There is no live demo yet.
+> **Status: early development.** The specification is approved, and the tests for the sync core are being written before its code. Those tests fail on purpose until the code is written. There is no live demo yet.
 
 ## Design
 
