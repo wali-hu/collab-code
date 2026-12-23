@@ -109,6 +109,8 @@ Redis pub/sub does not store messages, so a disconnected instance misses them. T
 - **Repair:** every 10 seconds, and after every Redis reconnect, each instance publishes its state vector (a compact summary of what it has). Instances that hold more reply with the difference.
 - **Edits that arrive too early:** if a message was lost, a later edit may build on text the instance does not have. An edit from a client is then not kept: the server answers with `SYNC_REQUEST`, and the client sends everything that is missing in one piece. The server acknowledges nothing from that client until then. An edit from Redis was already accepted by another instance, so it waits in a small queue. When the gap closes, `collab-core` lists every update that became part of the document.
 - **Limits apply once, where an edit enters:** an instance checks the limits in section 5.6 only for edits from its own clients. Edits from Postgres, from Redis, and from the server to a browser only have to be well-formed. Two instances can otherwise each accept an edit that fits, and then refuse each other's forever.
+- **Edits that build on another instance's edits:** instance B can receive an edit from A before A has saved it. If A crashes then, an edit that B saved on top of it would be unusable after the next restart. A therefore tells the others when a batch is saved, and B adds everything that is not confirmed yet to its own next save. After 5 s without a confirmation, B saves it in any case.
+- **Control messages can get lost too:** every 10 seconds, each open room checks in Postgres whether its links were reset or the room was deleted, and in Redis whether the sessions of its people still exist.
 - **Durability:** Postgres is the source of truth. Redis can be wiped without losing document data; users would only have to log in again.
 - **Unacknowledged edits:** if an instance crashes before saving, the author's browser still holds the edit and sends it again on reconnect.
 
@@ -121,13 +123,13 @@ Latest stable releases on crates.io and npm on 2026-12-22. Exact versions go in 
 | Rust | 1.96.0 | Installed locally; satisfies every minimum version below |
 | leptos / leptos_actix / leptos_router | 0.8.23 / 0.8.8 / 0.8.17 | 0.9.0-rc2 exists; we stay on stable (D5) |
 | cargo-leptos | 0.3.13 | Not installed locally yet |
-| actix-web / actix-ws / actix-session | 4.24.2 / 0.5.0 / 0.12.2 | |
+| actix-web / actix-ws | 4.24.2 / 0.5.0 | Sessions are our own code (about 200 lines), because guest roles need to be added one at a time |
 | yrs | 0.28.2 | |
 | tokio | 1.55.0 | |
 | sqlx | 0.9.1 | Needs Rust 1.94 or newer |
-| redis / deadpool-redis | 1.8.5 / 0.23.1 | Stay on redis 1.x: deadpool-redis and actix-session both require it |
+| redis | 1.8.5 | Its own connection manager shares one connection and reconnects, so there is no pool |
 | bollard | 0.22.0 | |
-| oauth2 | 5.0.0 | |
+| reqwest | 0.13.5 | For the two requests of the GitHub login, with rustls |
 | CodeMirror state / view | 6.7.6 / 6.44.4 | |
 | Tailwind CSS | 4.3.5 | |
 
@@ -236,7 +238,7 @@ CI fails if any budget is exceeded. The WASM build uses a separate profile (`opt
 |---|---|---|
 | `users` | `id` uuid PK, `github_id` bigint unique, `login`, `avatar_url`, `created_at` | The GitHub access token is never stored |
 | `rooms` | `id` uuid PK, `owner_id` FK, `title`, `language`, `link_epoch` int, `created_at`, `last_active_at`, `deleted_at` | Raising `link_epoch` invalidates old links |
-| `room_members` | (`room_id`, `user_id`) PK, `role`, `link_epoch`, `joined_at` | Role is `owner`, `editor` or `viewer`. Owners ignore the epoch |
+| `room_members` | (`room_id`, `user_id`) PK, `role`, `link_epoch`, `joined_at` | Role is `editor` or `viewer`, and counts only for the current epoch. The owner is in `rooms.owner_id` |
 | `room_state` | `room_id` PK, `state` bytea, `updated_at` | Compacted yrs document |
 | `room_updates` | `id` bigserial PK, `room_id` FK, `payload` bytea, `created_at` | Append-only log since the last compaction |
 | `versions` | `id` uuid PK, `room_id` FK, `kind`, `label`, `text`, `sha256`, `language`, `created_by`, `created_at` | Kind is `auto`, `manual` or `pre_restore` |
@@ -252,12 +254,14 @@ CI fails if any budget is exceeded. The WASM build uses a separate profile (`opt
 | Key or channel | Purpose | Expiry |
 |---|---|---|
 | `room:{id}` channel | Updates, presence, repair, run output and control events between instances | None |
-| `session:{id}` | Login and guest sessions. A guest's roles are stored here, because guests have no row in `users` | 7 days |
+| `session:{hash}` | Login and guest sessions. A guest's roles are stored here, because guests have no row in `users`. The key is an HMAC of the ID in the cookie, so reading Redis is not enough to use a session | 7 days |
 | `oauth:{state}` | A login that has started | 10 minutes |
-| `presence:{room}:{instance}` | Who is connected to that instance | 30 s, refreshed every 10 s |
+| `authors:{room}:{session}` | New authors that a session has added to a room (R38) | 7 days |
 | `rl:{scope}:{subject}` | Rate-limit counters | Length of the window |
 
 Each channel message carries its sender's instance ID, so an instance ignores its own messages.
+
+Presence has no key of its own. Each instance publishes changes at once and its complete list every 10 s. The others forget an instance that has been silent for 30 s.
 
 ### 4.3 Shareable links
 
@@ -279,6 +283,8 @@ These checks happen **before** the upgrade:
 | Valid user or guest session | 401 |
 | Room exists and the caller has a role in it | 404 for both, so room IDs cannot be probed |
 | Client offers `collab.v1` | 426 |
+| The room has fewer than 150 connections | 503 |
+| The server is not shutting down | 503 |
 | Connection rate limit | 429 |
 
 The WebSocket carries only live data. Run, save version, restore and settings are server functions over HTTPS.
@@ -383,6 +389,8 @@ People without any role get 404 instead of 403 for every room request, so room I
 | Outgoing queue per connection | 256 messages or 4 MiB |
 | Incoming messages per connection | 60 per second, burst 120 |
 | Cursor messages sent by a client | 20 per second |
+| Incoming text message | 4 KiB |
+| Incoming messages of one connection that wait for the room | 2 MiB, then the server stops reading from it |
 
 These limits apply to edits from clients (section 2.3). If several instances accept edits at the same moment, a document can end up slightly over the text or state limit. It can then still be read by everyone, and edits that make it smaller are accepted.
 
@@ -695,7 +703,7 @@ Rule numbers are permanent. A dropped rule is marked "removed" and its number is
 
 **R36. One connection cannot use up the server's processing time.** Layers: U, W
 
-Some small frames take yrs seconds to apply (section 5.6). Each connection therefore has a budget of processing time: a burst of 1 s that refills at 0.1 s per second. The budget belongs to the session and room, so reconnecting does not refill it. A frame is tried in small slices on a copy when it has many blocks, and is given up when the budget runs out. The real document changes only if the whole frame fits. Room work never runs on the threads that serve sockets.
+Some small frames take yrs seconds to apply (section 5.6). Each connection therefore has a budget of processing time: a burst of 1 s that refills at 0.1 s per second. The budget belongs to the session and room, so reconnecting does not refill it. The budget counts only time spent computing, so a busy machine does not use it up. A single frame is also given up when it blocks its room for too long in real time. A frame is tried in small slices on a copy when it has many blocks, and is given up when the budget runs out. The real document changes only if the whole frame fits. Room work never runs on the threads that serve sockets.
 
 - Must pass:
   - Honest heavy frames are accepted: a 500 KiB paste, 1,000 replacements in one step, and one hour of offline typing
