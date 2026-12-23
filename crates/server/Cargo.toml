@@ -7,6 +7,34 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "collab-server"
+path = "src/main.rs"
+
+[dependencies]
+actix-web = { version = "=4.24.2", default-features = false, features = ["cookies", "macros"] }
+actix-ws = "=0.5.0"
+base64 = "=0.23.1"
+bytestring = "=1.6.1"
+collab-core = { path = "../collab-core" }
+fastrand.workspace = true
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+getrandom = "=0.4.4"
+hmac = "=0.13.0"
+redis = { version = "=1.8.5", default-features = false, features = ["aio", "connection-manager", "tokio-comp"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["form", "json", "rustls"] }
+rustix = { version = "=1.1.7", features = ["time"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.11.3"
+sqlx = { version = "=0.9.1", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "uuid"] }
+thiserror.workspace = true
+tokio = { version = "=1.55.0", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "json"] }
+url = "=2.5.9"
+uuid = { version = "=1.30.0", features = ["serde", "v4"] }
+
 [dev-dependencies]
 collab-core = { path = "../collab-core" }
 fastrand.workspace = true
