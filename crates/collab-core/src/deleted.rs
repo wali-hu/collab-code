@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::wire::Stretch;
 
@@ -18,6 +19,15 @@ impl Deleted {
             .get(&stretch.client)
             .and_then(|ends| ends.range(..=stretch.start).next_back())
             .is_some_and(|(_, &end)| end >= stretch.end)
+    }
+
+    /// Equal for copies in which the same characters are deleted.
+    pub fn fingerprint(&self) -> u64 {
+        let mut clients: Vec<_> = self.by_client.iter().collect();
+        clients.sort_unstable();
+        let mut hasher = DefaultHasher::new();
+        clients.hash(&mut hasher);
+        hasher.finish()
     }
 
     pub fn insert(&mut self, stretch: &Stretch) {

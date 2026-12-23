@@ -7,8 +7,8 @@ use yrs::undo::{Options as UndoOptions, UndoManager};
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{
-    Any, ClientID, Doc, GetString, Observable, OffsetKind, Options, Out, ReadTxn, StateVector,
-    Text, TextRef, Transact, TransactionMut, Update, WriteTxn,
+    Any, Assoc, ClientID, Doc, GetString, IndexedSequence, Observable, OffsetKind, Options, Out,
+    ReadTxn, StateVector, StickyIndex, Text, TextRef, Transact, TransactionMut, Update, WriteTxn,
 };
 
 use crate::deleted::Deleted;
@@ -25,6 +25,10 @@ const UNDO_GROUP_MILLIS: u64 = 500;
 /// beyond its own bytes: it can split two existing blocks, and each split adds
 /// a new header with two neighbour IDs.
 const SPLIT_OVERHEAD_BYTES: usize = 80;
+
+/// Frames with more blocks or new deletions than this are tried in slices of this
+/// size first, so that a slow one can be given up in between.
+const SLICE: usize = 32;
 
 /// Local edits stop at this clock, half of what the format allows. Only a forged
 /// update can bring a clock this far. A new copy with a new client ID can edit.
@@ -116,6 +120,7 @@ pub struct SyncEngine {
     text: TextRef,
     undo: UndoManager<()>,
     limits: Limits,
+    clock: Arc<dyn Clock>,
     mirror: Mirror,
     /// Text changes of the latest transaction, written by a yrs observer.
     observed: Arc<Mutex<Vec<TextEdit>>>,
@@ -165,7 +170,7 @@ impl SyncEngine {
             capture_timeout_millis: UNDO_GROUP_MILLIS,
             tracked_origins: HashSet::from([LOCAL.into()]),
             capture_transaction: None,
-            timestamp: clock,
+            timestamp: Arc::clone(&clock),
             init_undo_stack: Vec::new(),
             init_redo_stack: Vec::new(),
         });
@@ -176,6 +181,7 @@ impl SyncEngine {
             text,
             undo,
             limits,
+            clock,
             mirror: Mirror::default(),
             observed,
             state_bytes: 0,
@@ -267,12 +273,16 @@ impl SyncEngine {
     ///
     /// An update that builds on missing edits is not kept. Its cost would fall on
     /// whoever sends the missing edits.
-    fn apply_from_client(&mut self, update: Vec<u8>) -> Result<Received, ApplyError> {
+    fn apply_from_client(
+        &mut self,
+        update: Vec<u8>,
+        budget_millis: Option<u64>,
+    ) -> Result<Received, ReceiveError> {
         let contents = wire::check_update(&update).map_err(|_| ApplyError::InvalidUpdate)?;
         if contents.blocks > self.limits.max_frame_blocks
             || contents.reaches.len() > self.limits.max_frame_clients
         {
-            return Err(ApplyError::DocumentTooLarge);
+            return Err(ApplyError::DocumentTooLarge.into());
         }
         if !self.missing_for(&contents).is_empty() {
             return Ok(Received {
@@ -283,19 +293,88 @@ impl SyncEngine {
         if !self.has_news(&contents) {
             return Ok(Received::default());
         }
-        let authors = contents.reaches.keys();
-        let new_authors = authors.filter(|c| !self.known.contains_key(c)).count();
-        if self.count_new_deletions(&contents) > self.limits.max_frame_blocks
+        let new_authors = self.count_new_authors(&contents);
+        let new_deletions = self.count_new_deletions(&contents);
+        if new_deletions > self.limits.max_frame_blocks
             || (new_authors > 0 && self.known.len() + new_authors > self.limits.max_authors)
         {
-            return Err(ApplyError::DocumentTooLarge);
+            return Err(ApplyError::DocumentTooLarge.into());
+        }
+        if let Some(budget) = budget_millis
+            && contents.blocks + new_deletions > SLICE
+        {
+            // Applying it to the real document takes as long again.
+            self.try_in_slices(&update, budget / 2)?;
         }
         self.check_size_with(&update, &contents)?;
         // Accepted updates from elsewhere may have waited for this one.
         let released = self.waiting.take_ready_after(&contents);
         let mut batch = vec![(update, contents)];
         batch.extend(released);
-        self.integrate(batch)
+        Ok(self.integrate(batch)?)
+    }
+
+    /// Applies an update to a copy, unless that takes too long.
+    fn try_in_slices(&self, update: &[u8], budget_millis: u64) -> Result<(), ReceiveError> {
+        let start = self.clock.now();
+        let slices = wire::split_update(update, SLICE).map_err(|_| ApplyError::InvalidUpdate)?;
+        let (copy, _) = new_document(MAX_CLIENT_ID);
+        apply_to(
+            &copy,
+            decode(&self.encoded_since(&StateVector::default())?)?,
+        )?;
+        for slice in slices {
+            if self.clock.now().saturating_sub(start) >= budget_millis {
+                return Err(ReceiveError::OutOfTime);
+            }
+            apply_to(&copy, decode(&slice)?)?;
+        }
+        Ok(())
+    }
+
+    fn count_new_authors(&self, contents: &Contents) -> usize {
+        let authors = contents.reaches.keys();
+        authors.filter(|c| !self.known.contains_key(c)).count()
+    }
+
+    /// Number of authors that a frame would add to the document. Returns 0 for a
+    /// frame that is going to be refused as malformed.
+    pub fn new_authors_in(&self, frame: &[u8]) -> usize {
+        match Frame::decode(frame, self.limits.max_frame_bytes) {
+            Ok(Frame::SyncReply { update, .. } | Frame::Update { update, .. }) => {
+                wire::check_update(&update).map_or(0, |c| self.count_new_authors(&c))
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether everything in an update is part of this document. An update that
+    /// waits for missing edits is not.
+    pub fn contains(&self, update: &[u8]) -> Result<bool, ApplyError> {
+        let contents = wire::check_update(update).map_err(|_| ApplyError::InvalidUpdate)?;
+        Ok(self.missing_for(&contents).is_empty() && !self.has_news(&contents))
+    }
+
+    /// Describes this copy for [`SyncEngine::repair_answer`]. The state vector
+    /// alone does not show which characters are deleted.
+    pub fn repair_request(&self) -> Vec<u8> {
+        let fingerprint = self.deleted.fingerprint().to_le_bytes();
+        [&fingerprint[..], &self.state_vector()].concat()
+    }
+
+    /// What the sender of a repair request is missing. Returns `None` if that is
+    /// nothing, or if the request is malformed.
+    pub fn repair_answer(&self, request: &[u8]) -> Option<Vec<u8>> {
+        let (fingerprint, state_vector) = request.split_first_chunk()?;
+        wire::check_state_vector(state_vector).ok()?;
+        let theirs = StateVector::decode_v1(state_vector).ok()?;
+        let has_all = |(&client, clock): (&u64, &u32)| theirs.get(&ClientID::new(client)) >= *clock;
+        if self.known.iter().all(has_all)
+            && u64::from_le_bytes(*fingerprint) == self.deleted.fingerprint()
+        {
+            return None;
+        }
+        self.encoded_since(&theirs).ok()
     }
 
     /// Clients whose earlier edits are missing here, and the clocks needed.
@@ -405,6 +484,25 @@ impl SyncEngine {
 
     /// Handles one incoming binary frame.
     pub fn receive(&mut self, frame: &[u8]) -> Result<Received, ReceiveError> {
+        self.receive_frame(frame, None)
+    }
+
+    /// Same as [`SyncEngine::receive`], but gives up with
+    /// [`ReceiveError::OutOfTime`] when handling the frame takes longer than
+    /// `budget_millis` on the engine's clock. The document is then unchanged.
+    pub fn receive_within(
+        &mut self,
+        frame: &[u8],
+        budget_millis: u64,
+    ) -> Result<Received, ReceiveError> {
+        self.receive_frame(frame, Some(budget_millis))
+    }
+
+    fn receive_frame(
+        &mut self,
+        frame: &[u8],
+        budget_millis: Option<u64>,
+    ) -> Result<Received, ReceiveError> {
         match Frame::decode(frame, self.limits.max_frame_bytes)? {
             Frame::SyncRequest { state_vector } => {
                 wire::check_state_vector(&state_vector).map_err(|_| ApplyError::InvalidUpdate)?;
@@ -420,7 +518,7 @@ impl SyncEngine {
                 let mut received = if self.limits.trusts_sender {
                     self.apply_accepted(&update)?
                 } else {
-                    self.apply_from_client(update)?
+                    self.apply_from_client(update, budget_millis)?
                 };
                 if received.waiting {
                     let state_vector = self.state_vector();
@@ -435,28 +533,32 @@ impl SyncEngine {
         }
     }
 
-    /// Same as [`SyncEngine::receive`], but gives up with
-    /// [`ReceiveError::OutOfTime`] when handling the frame takes longer than
-    /// `budget_millis` on the engine's clock. The document is then unchanged.
-    pub fn receive_within(
-        &mut self,
-        _frame: &[u8],
-        _budget_millis: u64,
-    ) -> Result<Received, ReceiveError> {
-        todo!("R36")
-    }
-
     /// Describes a cursor so that it stays next to the same character while the
     /// text changes, on every copy. Returns `None` if `position` is outside the
     /// text or inside a character.
-    pub fn cursor_at(&self, _position: u32) -> Option<Vec<u8>> {
-        todo!("R11")
+    pub fn cursor_at(&self, position: u32) -> Option<Vec<u8>> {
+        let here = TextEdit {
+            from: position,
+            to: position,
+            insert: String::new(),
+        };
+        self.mirror.check(&[here]).ok()?;
+        let txn = self.doc.transact();
+        let index = self.text.sticky_index(&txn, position, Assoc::After)?;
+        Some(index.encode_v1())
     }
 
     /// Current position of a cursor from [`SyncEngine::cursor_at`]. Returns
     /// `None` if it is malformed or builds on edits this copy does not have.
-    pub fn cursor_position(&self, _cursor: &[u8]) -> Option<u32> {
-        todo!("R11")
+    pub fn cursor_position(&self, cursor: &[u8]) -> Option<u32> {
+        // Cursors come from other people, so yrs only gets checked ones.
+        if let Some((client, clock)) = wire::check_cursor(cursor).ok()?
+            && self.known_clock(client) <= clock
+        {
+            return None;
+        }
+        let index = StickyIndex::decode_v1(cursor).ok()?;
+        Some(index.get_offset(&self.doc.transact())?.index)
     }
 
     /// Reverts the latest local edit. Returns `None` if there is nothing to undo.
@@ -604,6 +706,18 @@ impl SyncEngine {
 /// Upper limit for how much an update adds to the encoded state.
 fn growth(update: &[u8], contents: &Contents) -> usize {
     update.len() + (contents.blocks + contents.deletions.len()) * SPLIT_OVERHEAD_BYTES
+}
+
+/// Combines updates that were applied one after the other. Returns them as they
+/// are if that does not give a single valid update.
+pub fn merge_updates(updates: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    if updates.len() < 2 {
+        return updates;
+    }
+    match yrs::merge_updates_v1(&updates) {
+        Ok(merged) if wire::check_update(&merged).is_ok() => vec![merged],
+        _ => updates,
+    }
 }
 
 fn encode(doc: &Doc) -> Vec<u8> {

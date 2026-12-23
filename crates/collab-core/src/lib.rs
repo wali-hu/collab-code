@@ -16,7 +16,7 @@ mod wire;
 
 pub use engine::{
     ApplyError, EditError, LocalChange, ReceiveError, Received, SyncEngine, TextEdit,
-    first_divergence,
+    first_divergence, merge_updates,
 };
 pub use limits::Limits;
 pub use protocol::{ClientMessage, CloseCode, Frame, FrameError, MessageError};
