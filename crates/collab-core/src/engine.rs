@@ -93,6 +93,8 @@ pub enum ReceiveError {
     Frame(#[from] FrameError),
     #[error(transparent)]
     Apply(#[from] ApplyError),
+    #[error("frame needs too much processing time")]
+    OutOfTime,
 }
 
 impl ReceiveError {
@@ -101,6 +103,7 @@ impl ReceiveError {
             Self::Frame(error) => error.close_code(),
             Self::Apply(ApplyError::InvalidUpdate) => CloseCode::Malformed,
             Self::Apply(ApplyError::DocumentTooLarge) => CloseCode::DocumentTooLarge,
+            Self::OutOfTime => CloseCode::TooMuchWork,
         }
     }
 }
@@ -430,6 +433,30 @@ impl SyncEngine {
                 ..Received::default()
             }),
         }
+    }
+
+    /// Same as [`SyncEngine::receive`], but gives up with
+    /// [`ReceiveError::OutOfTime`] when handling the frame takes longer than
+    /// `budget_millis` on the engine's clock. The document is then unchanged.
+    pub fn receive_within(
+        &mut self,
+        _frame: &[u8],
+        _budget_millis: u64,
+    ) -> Result<Received, ReceiveError> {
+        todo!("R36")
+    }
+
+    /// Describes a cursor so that it stays next to the same character while the
+    /// text changes, on every copy. Returns `None` if `position` is outside the
+    /// text or inside a character.
+    pub fn cursor_at(&self, _position: u32) -> Option<Vec<u8>> {
+        todo!("R11")
+    }
+
+    /// Current position of a cursor from [`SyncEngine::cursor_at`]. Returns
+    /// `None` if it is malformed or builds on edits this copy does not have.
+    pub fn cursor_position(&self, _cursor: &[u8]) -> Option<u32> {
+        todo!("R11")
     }
 
     /// Reverts the latest local edit. Returns `None` if there is nothing to undo.

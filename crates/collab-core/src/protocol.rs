@@ -7,6 +7,7 @@ pub enum CloseCode {
     FrameTooLarge = 1009,
     Malformed = 4400,
     DocumentTooLarge = 4409,
+    TooMuchWork = 4429,
 }
 
 /// A binary WebSocket frame (docs/SPEC.md, section 5.1).

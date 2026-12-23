@@ -10,3 +10,6 @@ mod r02_surrogate_pairs;
 mod r07_undo;
 mod r08_malformed_input;
 mod r09_size_limits;
+mod r11_cursors;
+#[cfg(not(target_arch = "wasm32"))]
+mod r36_processing_time;
