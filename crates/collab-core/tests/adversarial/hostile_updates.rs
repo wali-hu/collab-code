@@ -221,7 +221,10 @@ fn splitting_an_emoji_keeps_copies_and_editors_equal() {
 mod properties {
     use proptest::prelude::*;
 
+    use collab_core::{ReceiveError, TextEdit};
+
     use crate::common::js_len;
+    use crate::wire::send;
 
     use super::*;
 
@@ -331,6 +334,17 @@ mod properties {
 
     /// Mixes attacks with honest edits and checks the room after every step.
     fn run(attacks: Vec<Vec<u8>>) -> Result<SyncEngine, TestCaseError> {
+        // The same as client frames, which take another way into the document.
+        run_with(attacks.clone(), |room, update| {
+            send(room, update).map(|received| received.edits)
+        })?;
+        run_with(attacks, |room, update| Ok(room.apply_update(&update)?))
+    }
+
+    fn run_with(
+        attacks: Vec<Vec<u8>>,
+        apply: fn(&mut SyncEngine, Vec<u8>) -> Result<Vec<TextEdit>, ReceiveError>,
+    ) -> Result<SyncEngine, TestCaseError> {
         let (mut room, mut honest) = (engine(1), engine(2));
         let start = room.local_edit(&[edit(0, 0, "ab😀cd😎e")]).unwrap();
         let mut editor = room.text();
@@ -339,10 +353,10 @@ mod properties {
             let honest_edit = honest.local_edit(&[edit(0, 0, "h")]).unwrap();
             for update in [attack, honest_edit] {
                 let before = room.state_vector();
-                match room.apply_update(&update) {
+                match apply(&mut room, update) {
                     Ok(edits) => editor = apply_like_editor(&editor, &edits),
                     Err(error) => {
-                        prop_assert_eq!(error, ApplyError::InvalidUpdate);
+                        prop_assert_eq!(error, ApplyError::InvalidUpdate.into());
                         prop_assert_eq!(&before, &room.state_vector());
                     }
                 }

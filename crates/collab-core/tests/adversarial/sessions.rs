@@ -171,3 +171,37 @@ fn a_lost_update_is_repaired_for_everyone() {
         assert_eq!(first_divergence(&[&a, &b, &newcomer]), None);
     }
 }
+
+/// The server moves documents between threads.
+#[wasm_bindgen_test(unsupported = test)]
+fn an_engine_can_move_to_another_thread() {
+    fn check<T: Send>() {}
+    check::<SyncEngine>();
+}
+
+/// Undo keeps deleted text in memory. That is private to this copy: it must not
+/// use up the size limit, and others must not receive it.
+#[wasm_bindgen_test(unsupported = test)]
+fn text_kept_only_for_undo_is_neither_counted_nor_sent() {
+    let (mut client, mut server) = (engine(1), engine(2));
+    let start = client.local_edit(&[edit(0, 0, "start")]).unwrap();
+    server.apply_update(&start).unwrap();
+    // Offline, someone pastes and deletes 10 MB in total.
+    let paste = "a".repeat(200_000);
+    for i in 0..50 {
+        client
+            .local_edit(&[edit(0, 0, &paste)])
+            .unwrap_or_else(|error| panic!("paste {i}: {error}"));
+        client.local_edit(&[edit(0, 200_000, "")]).unwrap();
+    }
+    client.local_edit(&[edit(5, 5, "!")]).unwrap();
+    let reply = client.receive(&request(&server)).unwrap().reply.unwrap();
+    assert!(reply.len() < 10_000, "{} bytes", reply.len());
+    server.receive(&reply).unwrap();
+    assert_eq!(server.text(), "start!");
+    // Everything can still be undone here.
+    while client.undo().is_some() {}
+    assert_eq!(client.text(), "");
+    while client.redo().is_some() {}
+    assert_eq!(client.text(), "start!");
+}

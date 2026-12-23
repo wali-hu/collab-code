@@ -8,8 +8,8 @@
 //! text and deletions. This module accepts exactly that part of the format and
 //! refuses everything else, so the risky parts of yrs are never reached. It also
 //! reports which earlier edits an update builds on, because yrs must never get
-//! an update that it cannot apply yet (see `waiting`). Reading stops at the first problem and nothing is allocated from a
-//! length the sender claims.
+//! an update that it cannot apply yet (see `waiting`). Reading stops at the first
+//! problem and nothing is allocated from a length the sender claims.
 //!
 //! The format is the Yjs update encoding, version 1. In short:
 //!
@@ -41,6 +41,14 @@ pub struct Malformed;
 /// Position of one character: who inserted it, and their clock at the time.
 type Id = (u64, u32);
 
+/// Neighbouring characters of one client, from clock `start` up to before `end`.
+#[derive(Debug, Clone, Copy)]
+pub struct Stretch {
+    pub client: u64,
+    pub start: u32,
+    pub end: u32,
+}
+
 /// What an update contains and what has to be there before it.
 #[derive(Debug)]
 pub struct Contents {
@@ -50,7 +58,10 @@ pub struct Contents {
     /// document must have reached for each of them.
     pub needs: HashMap<u64, u32>,
     pub blocks: usize,
-    pub deleted_ranges: usize,
+    /// Characters that the update deletes.
+    pub deletions: Vec<Stretch>,
+    /// Blocks whose text was already deleted when the update was made.
+    pub deleted_blocks: Vec<Stretch>,
 }
 
 /// One client's blocks. Their clocks follow each other without gaps.
@@ -70,6 +81,7 @@ pub fn check_update(bytes: &[u8]) -> Result<Contents, Malformed> {
     let mut input = Input(bytes);
     let mut sections = Vec::new();
     let mut blocks = Vec::new();
+    let mut deleted_blocks = Vec::new();
     let mut section_of = HashMap::new();
     for _ in 0..input.u32()? {
         let count = input.u32()?;
@@ -81,8 +93,12 @@ pub fn check_update(bytes: &[u8]) -> Result<Contents, Malformed> {
         let first = blocks.len();
         let mut end = start;
         for _ in 0..count {
-            let (length, neighbours) = input.block()?;
-            end = advance(end, length)?;
+            let (kind, length, neighbours) = input.block()?;
+            let start = end;
+            end = advance(start, length)?;
+            if kind == DELETED {
+                deleted_blocks.push(Stretch { client, start, end });
+            }
             blocks.push(Block { end, neighbours });
         }
         sections.push(Section {
@@ -109,7 +125,7 @@ pub fn check_update(bytes: &[u8]) -> Result<Contents, Malformed> {
         need(client, clock + 1);
     }
 
-    let mut deleted_ranges = 0;
+    let mut deletions = Vec::new();
     let mut clients = HashSet::new();
     for _ in 0..input.u32()? {
         let client = input.client()?;
@@ -123,7 +139,7 @@ pub fn check_update(bytes: &[u8]) -> Result<Contents, Malformed> {
                 return Err(Malformed);
             }
             end = advance(start, input.u32()?)?;
-            deleted_ranges += 1;
+            deletions.push(Stretch { client, start, end });
         }
         need(client, end);
     }
@@ -142,7 +158,8 @@ pub fn check_update(bytes: &[u8]) -> Result<Contents, Malformed> {
         reaches,
         needs,
         blocks: blocks.len(),
-        deleted_ranges,
+        deletions,
+        deleted_blocks,
     })
 }
 
@@ -255,9 +272,9 @@ impl<'a> Input<'a> {
         std::str::from_utf8(text).map_err(|_| Malformed)
     }
 
-    /// Returns the block's length in UTF-16 units, and its left and right
+    /// Returns the block's kind, its length in UTF-16 units, and its left and right
     /// neighbour at the time it was written.
-    fn block(&mut self) -> Result<(u32, [Option<Id>; 2]), Malformed> {
+    fn block(&mut self) -> Result<(u8, u32, [Option<Id>; 2]), Malformed> {
         let info = self.byte()?;
         let mut neighbours = [None, None];
         if info & HAS_ORIGIN != 0 {
@@ -273,7 +290,8 @@ impl<'a> Input<'a> {
             }
         }
         // The remaining bit marks an entry in a map, which we never have.
-        let length = match info & !(HAS_ORIGIN | HAS_RIGHT_ORIGIN) {
+        let kind = info & !(HAS_ORIGIN | HAS_RIGHT_ORIGIN);
+        let length = match kind {
             DELETED => self.u32()?,
             STRING => {
                 let units = self.string()?.encode_utf16().count();
@@ -283,7 +301,7 @@ impl<'a> Input<'a> {
             // nested types, and drops text that is attached to them on loading.
             _ => return Err(Malformed),
         };
-        Ok((length, neighbours))
+        Ok((kind, length, neighbours))
     }
 
     fn finish(self) -> Result<(), Malformed> {

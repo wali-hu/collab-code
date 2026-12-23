@@ -14,7 +14,7 @@ thiserror.workspace = true
 yrs.workspace = true
 
 [dev-dependencies]
-fastrand = "=2.5.0"
+fastrand.workspace = true
 wasm-bindgen-test = "=0.3.80"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

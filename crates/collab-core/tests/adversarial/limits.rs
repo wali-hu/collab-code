@@ -4,6 +4,7 @@ use collab_core::{ClientMessage, Frame, FrameError, Limits, ReceiveError, SyncEn
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use crate::common::{edit, engine};
+use crate::wire::send;
 
 fn small(client_id: u64, max_text_bytes: usize, max_state_bytes: usize) -> SyncEngine {
     let limits = Limits {
@@ -30,30 +31,39 @@ fn held_back_text_cannot_be_used_to_pass_the_limit() {
     let mut room = small(1, 1_000, 1 << 20);
     for update in &rest {
         // Whether these are accepted does not matter, as long as the limit holds.
-        let _ = room.apply_update(update);
+        let _ = send(&mut room, update.clone());
         assert_eq!(room.text(), "");
     }
-    let before = room.state_vector();
-    if room.apply_update(&first).is_err() {
-        assert_eq!((room.text().as_str(), room.state_vector()), ("", before));
-    }
+    send(&mut room, first).unwrap();
+    let refused = rest
+        .into_iter()
+        .filter(|u| send(&mut room, u.clone()).is_err());
+    assert!(refused.count() > 0);
     assert!(room.text().len() <= 1_000, "{} bytes", room.text().len());
 }
 
-/// Waiting updates are not part of the document yet, so they are not refused.
-/// Once they can be applied, the state limit has to hold.
+/// Updates that build on missing ones are not refused, but the state limit has
+/// to hold when they are sent again.
 #[wasm_bindgen_test(unsupported = test)]
 fn held_back_data_cannot_be_used_to_pass_the_state_limit() {
     let mut attacker = engine(9);
     let first = attacker.local_edit(&[edit(0, 0, "x")]).unwrap();
     let mut room = small(1, 1 << 20, 10_000);
-    for _ in 0..200 {
-        let update = attacker
-            .local_edit(&[edit(1, 1, &"y".repeat(100))])
-            .unwrap();
-        assert_eq!(room.apply_update(&update), Ok(vec![]));
+    let rest: Vec<_> = (0..200)
+        .map(|_| {
+            attacker
+                .local_edit(&[edit(1, 1, &"y".repeat(100))])
+                .unwrap()
+        })
+        .collect();
+    for update in &rest {
+        assert!(send(&mut room, update.clone()).unwrap().waiting);
     }
-    room.apply_update(&first).unwrap();
+    send(&mut room, first).unwrap();
+    let refused = rest
+        .into_iter()
+        .filter(|u| send(&mut room, u.clone()).is_err());
+    assert!(refused.count() > 0);
     let state_vector = vec![0];
     let request = Frame::SyncRequest { state_vector }.encode();
     let state = room.receive(&request).unwrap().reply.unwrap();
@@ -70,7 +80,7 @@ fn a_full_document_can_still_be_edited() {
     server.apply_update(&fill).unwrap();
     for i in 0..500 {
         let update = client.local_edit(&[edit(i, i + 1, "b")]).unwrap();
-        server.apply_update(&update).unwrap();
+        send(&mut server, update).unwrap();
     }
     assert_eq!(server.text(), "b".repeat(500) + &"a".repeat(500));
 }
@@ -88,7 +98,7 @@ fn state_never_grows_past_its_limit() {
         // Insertions in the middle split blocks, which costs the most.
         let at = rng.u32(..1_000);
         let update = client.local_edit(&[edit(at, at, "b")]).unwrap();
-        let result = server.apply_update(&update);
+        let result = send(&mut server, update);
         let request = Frame::SyncRequest {
             state_vector: vec![0],
         }

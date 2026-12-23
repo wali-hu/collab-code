@@ -8,12 +8,13 @@ use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{
     Any, ClientID, Doc, GetString, Observable, OffsetKind, Options, Out, ReadTxn, StateVector,
-    Text, TextRef, Transact, Update, WriteTxn,
+    Text, TextRef, Transact, TransactionMut, Update, WriteTxn,
 };
 
+use crate::deleted::Deleted;
 use crate::mirror::Mirror;
 use crate::waiting::Waiting;
-use crate::wire::{self, Contents, MAX_CLIENT_ID, TEXT_NAME};
+use crate::wire::{self, Contents, MAX_CLIENT_ID, Stretch, TEXT_NAME};
 use crate::{CloseCode, Frame, FrameError, Limits};
 
 /// Marks transactions that undo may revert.
@@ -59,9 +60,13 @@ pub struct Received {
     pub edits: Vec<TextEdit>,
     /// Set when the other side confirmed that edits up to this number are saved.
     pub acked: Option<u32>,
-    /// The update builds on edits this copy does not have. It is kept and applied
-    /// when they arrive. Until then it must not be confirmed as saved.
+    /// The update builds on edits this copy does not have, so it is not part of
+    /// the document and must not be confirmed as saved. Neither may later edits
+    /// of the same sender, until a sync has brought what is missing.
     pub waiting: bool,
+    /// Updates that became part of the document, in order. The server saves them
+    /// and sends them on. Empty if the frame contained nothing new.
+    pub applied: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -117,7 +122,11 @@ pub struct SyncEngine {
     client_id: u64,
     /// The state vector: how far this copy has seen each client's edits.
     known: HashMap<u64, u32>,
+    deleted: Deleted,
     waiting: Waiting,
+    /// Undo may keep deleted text in `doc`. The undo and redo stacks do not tell
+    /// when that ends, so this is never reset.
+    was_edited_here: bool,
 }
 
 impl SyncEngine {
@@ -169,7 +178,9 @@ impl SyncEngine {
             state_bytes: 0,
             client_id,
             known: HashMap::new(),
+            deleted: Deleted::default(),
             waiting: Waiting::default(),
+            was_edited_here: false,
         }
     }
 
@@ -188,27 +199,29 @@ impl SyncEngine {
         if self.local_clock_is_used_up() {
             return Err(EditError::DocumentTooLarge);
         }
-        if self.mirror.utf8_len_after(edits) > self.limits.max_text_bytes {
+        if !self.may_have_length(self.mirror.utf8_len_after(edits)) {
+            return Err(EditError::DocumentTooLarge);
+        }
+        let is_new_author = !self.known.contains_key(&self.client_id);
+        if is_new_author && self.known.len() >= self.limits.max_authors {
             return Err(EditError::DocumentTooLarge);
         }
         let inserted: usize = edits.iter().map(|e| e.insert.len()).sum();
         // An edit is at most one insertion and one deletion.
         let growth = inserted + 2 * edits.len() * SPLIT_OVERHEAD_BYTES;
         if !self.state_has_room_for(growth) {
-            return Err(EditError::DocumentTooLarge);
+            let write = |copy: &Doc, text: &TextRef| {
+                write_edits(text, &mut copy.transact_mut(), edits);
+                Ok(())
+            };
+            if !matches!(self.try_on_copy(write), Ok((_, true))) {
+                return Err(EditError::DocumentTooLarge);
+            }
         }
 
+        self.was_edited_here = true;
         let mut txn = self.doc.transact_mut_with(LOCAL);
-        // Backwards, so that earlier positions stay valid.
-        for edit in edits.iter().rev() {
-            if edit.to > edit.from {
-                self.text
-                    .remove_range(&mut txn, edit.from, edit.to - edit.from);
-            }
-            if !edit.insert.is_empty() {
-                self.text.insert(&mut txn, edit.from, &edit.insert);
-            }
-        }
+        write_edits(&self.text, &mut txn, edits);
         let update = txn.encode_update_v1();
         drop(txn);
 
@@ -220,21 +233,19 @@ impl SyncEngine {
         Ok(update)
     }
 
-    /// Applies an update from another copy and returns the changes for the editor.
-    ///
-    /// An update that builds on missing edits is kept and changes nothing yet.
+    /// Same as [`SyncEngine::apply_accepted`], but returns only the changes for
+    /// the editor.
     pub fn apply_update(&mut self, update: &[u8]) -> Result<Vec<TextEdit>, ApplyError> {
-        let contents = wire::check_update(update).map_err(|_| ApplyError::InvalidUpdate)?;
-        self.apply_checked(update, contents).map(|r| r.edits)
+        self.apply_accepted(update).map(|received| received.edits)
     }
 
-    fn apply_checked(&mut self, update: &[u8], contents: Contents) -> Result<Received, ApplyError> {
-        let missing: Vec<(u64, u32)> = contents
-            .needs
-            .iter()
-            .filter(|(client, clock)| self.known.get(client).unwrap_or(&0) < clock)
-            .map(|(&client, &clock)| (client, clock))
-            .collect();
+    /// Applies an update that a server has already accepted. Size limits do not
+    /// apply, because every copy has to end up with the same edits.
+    ///
+    /// An update that builds on missing edits is kept and applied after them.
+    pub fn apply_accepted(&mut self, update: &[u8]) -> Result<Received, ApplyError> {
+        let contents = wire::check_update(update).map_err(|_| ApplyError::InvalidUpdate)?;
+        let missing = self.missing_for(&contents);
         if !missing.is_empty() {
             self.waiting.add(update, contents, &missing);
             return Ok(Received {
@@ -242,30 +253,97 @@ impl SyncEngine {
                 ..Received::default()
             });
         }
-
-        let mut batch = vec![(update.to_vec(), contents)];
-        batch.extend(self.waiting.take_ready_after(&batch[0].1));
-        let mut size = self.check_size_with(&batch);
-        if size.is_err() {
-            // The queue already counts this update as applied, so start it anew.
-            self.waiting.clear();
-            if batch.len() > 1 {
-                batch.truncate(1);
-                size = self.check_size_with(&batch);
-            }
+        let mut batch = self.waiting.take_ready_after(&contents);
+        if self.has_news(&contents) {
+            batch.insert(0, (update.to_vec(), contents));
         }
-        let growth = size?;
-        let edits = self.integrate(&batch)?;
-        self.state_bytes += growth;
-        Ok(Received {
-            edits,
-            ..Received::default()
-        })
+        self.integrate(batch)
+    }
+
+    /// Applies an update from a client, within all limits.
+    ///
+    /// An update that builds on missing edits is not kept. Its cost would fall on
+    /// whoever sends the missing edits.
+    fn apply_from_client(&mut self, update: Vec<u8>) -> Result<Received, ApplyError> {
+        let contents = wire::check_update(&update).map_err(|_| ApplyError::InvalidUpdate)?;
+        if contents.blocks > self.limits.max_frame_blocks
+            || contents.reaches.len() > self.limits.max_frame_clients
+        {
+            return Err(ApplyError::DocumentTooLarge);
+        }
+        if !self.missing_for(&contents).is_empty() {
+            return Ok(Received {
+                waiting: true,
+                ..Received::default()
+            });
+        }
+        if !self.has_news(&contents) {
+            return Ok(Received::default());
+        }
+        let authors = contents.reaches.keys();
+        let new_authors = authors.filter(|c| !self.known.contains_key(c)).count();
+        if self.count_new_deletions(&contents) > self.limits.max_frame_blocks
+            || (new_authors > 0 && self.known.len() + new_authors > self.limits.max_authors)
+        {
+            return Err(ApplyError::DocumentTooLarge);
+        }
+        self.check_size_with(&update, &contents)?;
+        // Accepted updates from elsewhere may have waited for this one.
+        let released = self.waiting.take_ready_after(&contents);
+        let mut batch = vec![(update, contents)];
+        batch.extend(released);
+        self.integrate(batch)
+    }
+
+    /// Clients whose earlier edits are missing here, and the clocks needed.
+    fn missing_for(&self, contents: &Contents) -> Vec<(u64, u32)> {
+        let needs = contents.needs.iter().map(|(&c, &clock)| (c, clock));
+        needs
+            .filter(|&(client, clock)| self.known_clock(client) < clock)
+            .collect()
+    }
+
+    fn known_clock(&self, client: u64) -> u32 {
+        self.known.get(&client).copied().unwrap_or(0)
+    }
+
+    fn has_news(&self, contents: &Contents) -> bool {
+        let mut reaches = contents.reaches.iter();
+        reaches.any(|(&client, &clock)| self.known_clock(client) < clock)
+            || contents.deletions.iter().any(|d| !self.deleted.contains(d))
+    }
+
+    /// Text that arrives as deleted never becomes part of the visible text, so
+    /// its deletion costs nothing.
+    fn count_new_deletions(&self, contents: &Contents) -> usize {
+        let mut arrives_deleted = Deleted::default();
+        for stretch in self.new_deleted_blocks(contents) {
+            arrives_deleted.insert(&stretch);
+        }
+        let deletions = contents.deletions.iter();
+        deletions
+            .filter(|d| !self.deleted.contains(d) && !arrives_deleted.contains(d))
+            .count()
+    }
+
+    /// yrs ignores blocks it already has, even if they are now marked as deleted.
+    fn new_deleted_blocks(&self, contents: &Contents) -> Vec<Stretch> {
+        let blocks = contents.deleted_blocks.iter().map(|block| Stretch {
+            start: block.start.max(self.known_clock(block.client)),
+            ..*block
+        });
+        blocks.filter(|block| block.start < block.end).collect()
     }
 
     /// Gives yrs updates that have passed all checks, in one transaction.
-    fn integrate(&mut self, batch: &[(Vec<u8>, Contents)]) -> Result<Vec<TextEdit>, ApplyError> {
-        let decoded = decode_all(batch)?;
+    fn integrate(&mut self, batch: Vec<(Vec<u8>, Contents)>) -> Result<Received, ApplyError> {
+        if batch.is_empty() {
+            return Ok(Received::default());
+        }
+        let decoded = batch
+            .iter()
+            .map(|(update, _)| decode(update))
+            .collect::<Result<Vec<_>, _>>()?;
         self.clear_observed();
         let mut txn = self.doc.transact_mut();
         let mut result = Ok(());
@@ -282,13 +360,29 @@ impl SyncEngine {
             self.known = actual.iter().map(|(c, &n)| (c.get(), n)).collect();
             return Err(ApplyError::InvalidUpdate);
         }
-        for (_, contents) in batch {
-            self.note_reached(contents);
+        let mut applied = Vec::with_capacity(batch.len());
+        for (update, contents) in batch {
+            // The same update can have waited more than once.
+            if self.has_news(&contents) {
+                self.state_bytes += growth(&update, &contents);
+                self.note_contents(&contents);
+                applied.push(update);
+            }
         }
-        Ok(edits)
+        Ok(Received {
+            edits,
+            applied,
+            ..Received::default()
+        })
     }
 
-    fn note_reached(&mut self, contents: &Contents) {
+    fn note_contents(&mut self, contents: &Contents) {
+        for stretch in self.new_deleted_blocks(contents) {
+            self.deleted.insert(&stretch);
+        }
+        for stretch in &contents.deletions {
+            self.deleted.insert(stretch);
+        }
         for (&client, &clock) in &contents.reaches {
             let known = self.known.entry(client).or_default();
             *known = clock.max(*known);
@@ -297,7 +391,7 @@ impl SyncEngine {
 
     fn note_local_update(&mut self, update: &[u8]) {
         match wire::check_update(update) {
-            Ok(contents) => self.note_reached(&contents),
+            Ok(contents) => self.note_contents(&contents),
             Err(_) => debug_assert!(false, "local edits only produce valid updates"),
         }
     }
@@ -313,21 +407,23 @@ impl SyncEngine {
                 wire::check_state_vector(&state_vector).map_err(|_| ApplyError::InvalidUpdate)?;
                 let known =
                     StateVector::decode_v1(&state_vector).map_err(|_| ApplyError::InvalidUpdate)?;
-                let update = self.doc.transact().encode_state_as_update_v1(&known);
+                let update = self.encoded_since(&known)?;
                 Ok(Received {
                     reply: Some(Frame::SyncReply { seq: 0, update }.encode()),
                     ..Received::default()
                 })
             }
             Frame::SyncReply { update, .. } | Frame::Update { update, .. } => {
-                let contents =
-                    wire::check_update(&update).map_err(|_| ApplyError::InvalidUpdate)?;
-                if contents.blocks > self.limits.max_frame_blocks
-                    || contents.reaches.len() > self.limits.max_frame_clients
-                {
-                    return Err(ApplyError::DocumentTooLarge.into());
+                let mut received = if self.limits.trusts_sender {
+                    self.apply_accepted(&update)?
+                } else {
+                    self.apply_from_client(update)?
+                };
+                if received.waiting {
+                    let state_vector = self.state_vector();
+                    received.reply = Some(Frame::SyncRequest { state_vector }.encode());
                 }
-                Ok(self.apply_checked(&update, contents)?)
+                Ok(received)
             }
             Frame::Ack { seq } => Ok(Received {
                 acked: Some(seq),
@@ -411,48 +507,76 @@ impl SyncEngine {
         edits
     }
 
-    fn encoded_state(&self) -> Vec<u8> {
-        encode(&self.doc)
+    /// Everything that a copy with the state vector `known` is missing.
+    ///
+    /// Undo keeps deleted text in this document. Nobody else needs it, and it can
+    /// be much larger than the document, so it is left out by way of a copy.
+    fn encoded_since(&self, known: &StateVector) -> Result<Vec<u8>, ApplyError> {
+        if !self.was_edited_here {
+            return Ok(self.doc.transact().encode_state_as_update_v1(known));
+        }
+        let (copy, _) = new_document(MAX_CLIENT_ID);
+        apply_to(&copy, decode(&encode(&self.doc))?)?;
+        let update = copy.transact().encode_state_as_update_v1(known);
+        Ok(update)
     }
 
     fn state_has_room_for(&mut self, growth: usize) -> bool {
         if self.state_bytes + growth > self.limits.max_state_bytes {
-            self.state_bytes = self.encoded_state().len();
+            match self.encoded_since(&StateVector::default()) {
+                Ok(state) => self.state_bytes = state.len(),
+                Err(_) => return false,
+            }
         }
         self.state_bytes + growth <= self.limits.max_state_bytes
     }
 
-    /// Refuses updates that would make the document too large. Returns an upper
-    /// limit for how much they add to the encoded state.
-    fn check_size_with(&mut self, batch: &[(Vec<u8>, Contents)]) -> Result<usize, ApplyError> {
-        let bytes: usize = batch.iter().map(|(update, _)| update.len()).sum();
-        let parts: usize = batch
-            .iter()
-            .map(|(_, contents)| contents.blocks + contents.deleted_ranges)
-            .sum();
-        let growth = bytes + parts * SPLIT_OVERHEAD_BYTES;
-        if self.mirror.utf8_len() + bytes <= self.limits.max_text_bytes
-            && self.state_has_room_for(growth)
+    /// Servers that accept edits at the same time can bring a document over the
+    /// limit. Then the text may still shrink, but not grow.
+    fn may_have_length(&self, utf8_len: usize) -> bool {
+        utf8_len <= self.limits.max_text_bytes.max(self.mirror.utf8_len())
+    }
+
+    /// Refuses an update that would make the document too large.
+    fn check_size_with(&mut self, update: &[u8], contents: &Contents) -> Result<(), ApplyError> {
+        if self.mirror.utf8_len() + update.len() <= self.limits.max_text_bytes
+            && self.state_has_room_for(growth(update, contents))
         {
-            return Ok(growth);
+            return Ok(());
         }
-        // Close to a limit: try the updates on a copy and measure the result.
-        // The copy joins pieces of text that are still split in this document,
-        // so it shows the growth but not the size.
-        let state = self.encoded_state();
-        let current = Update::decode_v1(&state).map_err(|_| ApplyError::InvalidUpdate)?;
-        let (copy, text) = new_document(MAX_CLIENT_ID);
-        apply_all(&copy, vec![current])?;
-        let before = encode(&copy).len();
-        apply_all(&copy, decode_all(batch)?)?;
-        let added = encode(&copy).len().saturating_sub(before);
-        if text.get_string(&copy.transact()).len() > self.limits.max_text_bytes
-            || state.len() + added > self.limits.max_state_bytes
-        {
+        // Close to a limit: try the update and measure the result.
+        let decoded = decode(update)?;
+        let (utf8_len, state_fits) = self.try_on_copy(|copy, _| apply_to(copy, decoded))?;
+        if !self.may_have_length(utf8_len) || !state_fits {
             return Err(ApplyError::DocumentTooLarge);
         }
-        Ok(growth)
+        Ok(())
     }
+
+    /// Makes a change on a copy. Returns the length of the text afterwards and
+    /// whether the state limit allows the change. A change that does not make the
+    /// state larger is always allowed.
+    fn try_on_copy(
+        &self,
+        change: impl FnOnce(&Doc, &TextRef) -> Result<(), ApplyError>,
+    ) -> Result<(usize, bool), ApplyError> {
+        let state = self.encoded_since(&StateVector::default())?;
+        let (copy, text) = new_document(MAX_CLIENT_ID);
+        apply_to(&copy, decode(&state)?)?;
+        // The copy joins pieces of text that are still split in this document,
+        // so it shows the growth but not the size.
+        let before = encode(&copy).len();
+        change(&copy, &text)?;
+        let added = encode(&copy).len().saturating_sub(before);
+        let utf8_len = text.get_string(&copy.transact()).len();
+        let fits = added == 0 || state.len() + added <= self.limits.max_state_bytes;
+        Ok((utf8_len, fits))
+    }
+}
+
+/// Upper limit for how much an update adds to the encoded state.
+fn growth(update: &[u8], contents: &Contents) -> usize {
+    update.len() + (contents.blocks + contents.deletions.len()) * SPLIT_OVERHEAD_BYTES
 }
 
 fn encode(doc: &Doc) -> Vec<u8> {
@@ -460,19 +584,26 @@ fn encode(doc: &Doc) -> Vec<u8> {
         .encode_state_as_update_v1(&StateVector::default())
 }
 
-fn apply_all(doc: &Doc, updates: Vec<Update>) -> Result<(), ApplyError> {
-    let mut txn = doc.transact_mut();
-    updates
-        .into_iter()
-        .try_for_each(|update| txn.apply_update(update))
-        .map_err(|_| ApplyError::InvalidUpdate)
+fn write_edits(text: &TextRef, txn: &mut TransactionMut, edits: &[TextEdit]) {
+    // Backwards, so that earlier positions stay valid.
+    for edit in edits.iter().rev() {
+        if edit.to > edit.from {
+            text.remove_range(txn, edit.from, edit.to - edit.from);
+        }
+        if !edit.insert.is_empty() {
+            text.insert(txn, edit.from, &edit.insert);
+        }
+    }
 }
 
-fn decode_all(batch: &[(Vec<u8>, Contents)]) -> Result<Vec<Update>, ApplyError> {
-    batch
-        .iter()
-        .map(|(update, _)| Update::decode_v1(update).map_err(|_| ApplyError::InvalidUpdate))
-        .collect()
+fn decode(update: &[u8]) -> Result<Update, ApplyError> {
+    Update::decode_v1(update).map_err(|_| ApplyError::InvalidUpdate)
+}
+
+fn apply_to(doc: &Doc, update: Update) -> Result<(), ApplyError> {
+    doc.transact_mut()
+        .apply_update(update)
+        .map_err(|_| ApplyError::InvalidUpdate)
 }
 
 /// Index of the first copy whose text differs from the first one, if any.

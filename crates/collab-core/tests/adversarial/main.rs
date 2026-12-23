@@ -9,5 +9,6 @@ mod common;
 mod hostile_updates;
 mod limits;
 mod review_findings;
+mod second_review;
 mod sessions;
 mod wire;

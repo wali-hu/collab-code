@@ -10,16 +10,27 @@ repository = "https://github.com/wali-hu/collab-code"
 publish = false
 
 [workspace.dependencies]
+fastrand = "=2.5.0"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 thiserror = "=2.0.21"
-yrs = "=0.28.2"
+# "sync" lets the server move a document between threads.
+yrs = { version = "=0.28.2", features = ["sync"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Without optimizations, yrs, the engine and the test clients are so slow that
+# time limits in the tests would mean nothing. Overflow and debug checks stay on.
+[profile.dev]
+opt-level = 1
+[profile.dev.package.yrs]
+opt-level = 3
+[profile.dev.package.collab-core]
+opt-level = 3
 
 # Never set `panic = "abort"` for the server: a panic must end one room task,
 # not the whole process (docs/SPEC.md, section 3.3).

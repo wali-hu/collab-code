@@ -1,5 +1,12 @@
 //! Writes the Yjs update encoding, version 1, without any checks.
 
+use collab_core::{Frame, ReceiveError, Received, SyncEngine};
+
+/// Sends an update to the server's copy as a client would.
+pub fn send(room: &mut SyncEngine, update: Vec<u8>) -> Result<Received, ReceiveError> {
+    room.receive(&Frame::Update { seq: 1, update }.encode())
+}
+
 pub fn number(mut value: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     while value >= 0x80 {

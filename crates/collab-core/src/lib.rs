@@ -6,6 +6,7 @@
 //!
 //! The behaviour is specified by the numbered rules in `docs/SPEC.md`.
 
+mod deleted;
 mod engine;
 mod limits;
 mod mirror;

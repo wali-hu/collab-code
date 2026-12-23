@@ -4,7 +4,7 @@ use collab_core::{ApplyError, CloseCode, EditError, Frame, SyncEngine, first_div
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use crate::common::{edit, engine};
-use crate::wire::{block, number, text_block, update};
+use crate::wire::{block, number, send, text_block, update};
 
 fn room() -> SyncEngine {
     let mut room = engine(1);
@@ -26,9 +26,15 @@ fn held_back_blocks_cannot_hide_text_from_the_size_limit() {
     let text = "a".repeat(200_000);
     for client in 10..20 {
         let hidden = block(1, Some((77, 0)), None, &number(200_001));
-        let _ = room.apply_update(&update(client, 0, &[hidden], &[]));
-        let _ = room.apply_update(&update(client, 1, &[text_block(None, None, &text)], &[]));
-        let _ = room.apply_update(&update(client, 0, &[text_block(None, None, &text)], &[]));
+        let _ = send(&mut room, update(client, 0, &[hidden], &[]));
+        let _ = send(
+            &mut room,
+            update(client, 1, &[text_block(None, None, &text)], &[]),
+        );
+        let _ = send(
+            &mut room,
+            update(client, 0, &[text_block(None, None, &text)], &[]),
+        );
     }
     assert!(room.text().len() <= 512 * 1024, "{}", room.text().len());
     let mut newcomer = engine(2);
@@ -183,13 +189,14 @@ fn an_update_that_waits_is_reported() {
     let mut author = engine(8);
     let first = author.local_edit(&[edit(0, 0, "1")]).unwrap();
     let second = author.local_edit(&[edit(1, 1, "2")]).unwrap();
-    let frame = |update| Frame::Update { seq: 1, update }.encode();
     let mut room = engine(1);
-    let received = room.receive(&frame(second)).unwrap();
+    let received = send(&mut room, second.clone()).unwrap();
     assert!(received.waiting && received.edits.is_empty());
-    let received = room.receive(&frame(first)).unwrap();
-    assert!(!received.waiting);
-    assert_eq!(received.edits, [edit(0, 0, "12")]);
+    for (update, shown) in [(first, edit(0, 0, "1")), (second, edit(1, 1, "2"))] {
+        let received = send(&mut room, update).unwrap();
+        assert!(!received.waiting);
+        assert_eq!(received.edits, [shown]);
+    }
 }
 
 /// A small frame can ask for a huge amount of placement work.
@@ -282,10 +289,7 @@ fn split_text_counts_towards_the_state_limit() {
         let blocks: Vec<_> = (0..10)
             .map(|k| block(1, Some((1, (i * 10 + k) * 2 % 24_999)), None, &[1]))
             .collect();
-        if room
-            .apply_update(&update(9, u64::from(i) * 10, &blocks, &[]))
-            .is_err()
-        {
+        if send(&mut room, update(9, u64::from(i) * 10, &blocks, &[])).is_err() {
             break;
         }
     }
@@ -307,14 +311,15 @@ fn a_refused_update_releases_nothing() {
     let mut room = SyncEngine::with_limits(1, Arc::new(|| 0_u64), limits);
     let waits_for_both = text_block(Some((9, 199)), Some((8, 0)), "w");
     let waits_for_both = update(7, 0, &[waits_for_both], &[]);
-    assert_eq!(room.apply_update(&waits_for_both), Ok(vec![]));
+    assert!(send(&mut room, waits_for_both).unwrap().waiting);
     let too_large = update(9, 0, &[text_block(None, None, &"y".repeat(200))], &[]);
     assert_eq!(
-        room.apply_update(&too_large),
-        Err(ApplyError::DocumentTooLarge)
+        send(&mut room, too_large),
+        Err(ApplyError::DocumentTooLarge.into())
     );
     let honest = update(8, 0, &[text_block(None, None, "ok")], &[]);
-    assert_eq!(room.apply_update(&honest), Ok(vec![edit(0, 0, "ok")]));
+    let edits = send(&mut room, honest).unwrap().edits;
+    assert_eq!(edits, [edit(0, 0, "ok")]);
 }
 
 /// Needs a reused client ID. The engine's own edits then close the gap.

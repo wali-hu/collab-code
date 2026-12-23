@@ -7,7 +7,8 @@ const MAX_PARTS: usize = 10_000;
 /// Most bytes that may wait at one time.
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Updates that build on edits which have not arrived yet.
+/// Accepted updates that build on edits which have not arrived yet. Updates from
+/// a client never wait here: the client is asked for what is missing instead.
 ///
 /// yrs could hold these itself, but it stores them inside the document. There,
 /// a hostile update can hide text from the size limits, leave edits out of sync
@@ -108,7 +109,7 @@ impl Waiting {
 }
 
 fn parts(contents: &Contents) -> usize {
-    contents.blocks + contents.deleted_ranges + contents.needs.len()
+    contents.blocks + contents.deletions.len() + contents.needs.len()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -120,7 +121,8 @@ mod tests {
             reaches: HashMap::from([reaches]),
             needs: needs.iter().copied().collect(),
             blocks,
-            deleted_ranges: 0,
+            deletions: Vec::new(),
+            deleted_blocks: Vec::new(),
         }
     }
 
