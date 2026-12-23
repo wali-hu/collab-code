@@ -1,6 +1,6 @@
 # collab-code: specification
 
-Status: **approved on 2026-12-23** (rules R1 to R35, decisions in section 10).
+Status: **approved on 2026-12-23** (rules R1 to R38, decisions in section 10).
 Last updated: 2026-12-23
 
 collab-code is a real-time collaborative code editor. Several people open the same link, edit the same file at once, see each other's cursors, run the code in a sandbox, and restore older versions. All application logic is Rust, with a thin JS wrapper around CodeMirror.
@@ -377,6 +377,7 @@ People without any role get 404 instead of 403 for every room request, so room I
 | New deletions in one incoming frame | 10,000 separate ranges |
 | Authors in one incoming frame | 1,000 |
 | Authors in one document | 10,000 (every page load that edits is a new author) |
+| New authors per session and room | 1,000 (R38) |
 | Processing time per connection | Burst of 1 s, refilled at 0.1 s per second (R36) |
 | Connections per room | 150 |
 | Outgoing queue per connection | 256 messages or 4 MiB |
@@ -704,6 +705,16 @@ Some small frames take yrs seconds to apply (section 5.6). Each connection there
   - Many smaller frames that are slow only together: closed with 4429
   - Reconnecting after 4429 and sending the same frame again: closed again within 1 s
 
+**R38. One session cannot use up the authors of a room.** Layers: W
+
+A document has room for 10,000 authors (section 5.6), and every page load that edits is a new one. A session can add at most 1,000 authors to one room. The count is kept in Redis for as long as a session can last, so it holds on all instances and after reconnecting.
+
+- Must pass:
+  - 1,000 new authors from one session are accepted
+  - After that, other sessions can still open the room and edit
+- Must fail:
+  - One more new author from the same session, on another instance: closed with 4409, document unchanged
+
 **R37. Large edits are split so that the server accepts them.** Layers: U, B (Phase 5)
 
 The browser never sends a frame above the limits in section 5.6. It splits one edit with many separate changes into steps of at most 1,000 changes, and sends each step as its own frame. All steps together are one undo step.
@@ -975,9 +986,9 @@ Each phase follows the same steps: failing tests, build, adversarial checks, ind
 | 1 | This specification | None |
 | 2 | Workspace, CI and **failing tests** for `collab-core`. Then stop for review | R1 (U, P), R2 (U, P), R7 (U), R8 (P), R9 (U) |
 | 3 | Build `collab-core` until those tests pass | Same as Phase 2 |
-| 4 | Server, Postgres, Redis, WebSockets, access and login | R1 (W), R3 to R6, R8 to R18, R28 to R30, R34, R36 |
+| 4 | Server, Postgres, Redis, WebSockets, access and login | R1 (W), R3 to R6, R8 to R18, R28 to R30, R34, R36, R38 |
 | 5 | Leptos UI, editor, presence, version history, retention | R19, R20, R31, R32, R35, R37, and the browser tests for earlier rules |
-| 6 | Sandbox and rate limits | R21 to R27 |
+| 6 | Sandbox and rate limits. This includes limits per IP address and per user on new guest sessions and new authors, because someone can get around R38 with many guest sessions | R21 to R27 |
 | 7 | Load test, deployment, README, live demo | R33, manual checks |
 
 ### Known risks
@@ -990,6 +1001,6 @@ Each phase follows the same steps: failing tests, build, adversarial checks, ind
 | Latency targets are estimates | Measure in Phase 7 and publish the real numbers |
 | yrs is slow with many blocks at one position: a hostile 35 kB frame with 5,000 blocks took about 4 s, and slow frames can be repeated | R36 |
 | One edit with 10,000 separate changes, such as "replace all", takes about 3 s | R37 |
-| A room can run out of authors (10,000): after years of use, or within a second if someone with edit access does it on purpose. New people then cannot type | The text can still be read and copied into a new room. Restoring a version does not help, because it is an ordinary edit. Open: limit new authors per session |
+| A room can run out of authors (10,000): after years of use, or within a second if someone with edit access does it on purpose. New people then cannot type | The text can still be read and copied into a new room. Restoring a version does not help, because it is an ordinary edit. R38 limits one session, and Phase 6 limits all sessions of one IP address or user together |
 | Leptos is pre-1.0 and yrs is 0.x | Exact pins; upgrades are separate changes |
 | The development machine has 6 cores and 11 GB RAM, shared with the Lean jobs | Shared lock for heavy work; full load test only when the machine is idle |
