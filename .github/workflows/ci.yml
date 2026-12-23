@@ -35,9 +35,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test -p collab-core --locked --no-fail-fast
       # Overflow and debug checks differ in release builds, and yrs with them.
-      - run: cargo test --workspace --locked --no-fail-fast --release
+      - run: cargo test -p collab-core --locked --no-fail-fast --release
+
+  server-tests:
+    name: Spec tests (server)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: docker compose -f compose.test.yml up -d --wait
+      - run: cargo test -p collab-server --locked --no-fail-fast
 
   spec-tests-wasm:
     name: Spec tests (WASM)
