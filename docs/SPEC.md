@@ -107,7 +107,8 @@ Redis pub/sub does not store messages, so a disconnected instance misses them. T
 
 - **Opening a room:** subscribe to Redis first, buffer incoming messages, load from Postgres, then apply the buffer. Loading first would leave a gap.
 - **Repair:** every 10 seconds, and after every Redis reconnect, each instance publishes its state vector (a compact summary of what it has). Instances that hold more reply with the difference.
-- **Edits that arrive too early:** if a message was lost, a later edit may build on text the instance does not have. `collab-core` keeps such an edit in a small queue and reports it as waiting. The server does not acknowledge a waiting edit and answers with `SYNC_REQUEST`. When the gap closes, it saves and sends everything that became part of the document, not only the edit that closed the gap.
+- **Edits that arrive too early:** if a message was lost, a later edit may build on text the instance does not have. An edit from a client is then not kept: the server answers with `SYNC_REQUEST`, and the client sends everything that is missing in one piece. The server acknowledges nothing from that client until then. An edit from Redis was already accepted by another instance, so it waits in a small queue. When the gap closes, `collab-core` lists every update that became part of the document.
+- **Limits apply once, where an edit enters:** an instance checks the limits in section 5.6 only for edits from its own clients. Edits from Postgres, from Redis, and from the server to a browser only have to be well-formed. Two instances can otherwise each accept an edit that fits, and then refuse each other's forever.
 - **Durability:** Postgres is the source of truth. Redis can be wiped without losing document data; users would only have to log in again.
 - **Unacknowledged edits:** if an instance crashes before saving, the author's browser still holds the edit and sends it again on reconnect.
 
@@ -184,13 +185,13 @@ A CRDT is a data structure whose copies always reach the same result once they h
   browser: WebSocket events                       server: room task
 ```
 
-`SyncEngine` has no network, clock or async code. Callers pass in bytes and get bytes back. The same convergence tests can therefore run natively, in WASM, and over real sockets.
+`SyncEngine` has no network or async code, and its clock is passed in. Callers pass in bytes and get bytes back. The same convergence tests can therefore run natively, in WASM, and over real sockets.
 
 Five details that would cause bugs if missed:
 
 1. **Text offsets must be UTF-16 on both sides.** JavaScript counts UTF-16 units, while yrs defaults to UTF-8 bytes (**Documented** in its source). With the default, the first emoji would shift every later edit.
 2. **Line endings must not be rewritten.** CodeMirror normalizes `\r\n` by default, which would shift offsets. The shim fixes the line separator to `\n`, so `\r` stays an ordinary character.
-3. **Undo comes from yrs, not CodeMirror.** CodeMirror's own history could undo other people's edits.
+3. **Undo comes from yrs, not CodeMirror.** CodeMirror's own history could undo other people's edits. For undo, yrs keeps deleted text in the browser's copy. `collab-core` leaves that text out of size checks and sync replies, because nobody else needs it.
 4. **The server must not be built with `panic = "abort"`.** A bug triggered by a hostile update should end one room task, not the whole process.
 5. **yrs does not defend itself against hostile input.** All bytes are checked before yrs decodes them (see below).
 
@@ -198,7 +199,7 @@ Five details that would cause bugs if missed:
 
 Our documents contain one plain text and nothing else, so `collab-core` accepts only the part of the format that honest clients use: text and deletions in that one text. Embedded objects, formatting, maps, nested types, other shared texts, gaps, garbage blocks, oversized IDs, clocks above 2^31 - 1, blocks that wait for each other and unexpected trailing bytes are refused as malformed (4400). Lengths claimed by the sender are never trusted.
 
-**Edits that build on missing edits never reach yrs.** yrs would store them inside the document. There, hostile ones could hide 15 MB of text from the size limits, leave visible edits out of sync replies, and overflow the stack (**Measured**). `collab-core` works out what each update needs and keeps incomplete ones in its own queue of at most 4 MiB and 10,000 parts. When the queue is full it is emptied. That is safe because the state vector never claims these edits, so the next repair brings them again.
+**Edits that build on missing edits never reach yrs.** yrs would store them inside the document. There, hostile ones could hide 15 MB of text from the size limits, leave visible edits out of sync replies, and overflow the stack (**Measured**). `collab-core` works out what each update needs. Incomplete updates from a client are not kept, because their cost would fall on whoever closes the gap. Incomplete updates from another instance wait in a queue of at most 4 MiB and 10,000 parts. When the queue is full it is emptied. That is safe because the state vector never claims these edits, so the next repair brings them again.
 
 ### 3.4 Rendering and hydration
 
@@ -242,7 +243,7 @@ CI fails if any budget is exceeded. The WASM build uses a separate profile (`opt
 | `runs` | `id` uuid PK, `room_id` FK, `user_id` FK, `language`, `status`, `exit_code`, `output`, `duration_ms`, `created_at`, `finished_at` | A partial unique index allows one active run per room |
 
 - **Loading a room** reads `room_state` and `room_updates` in one repeatable-read transaction, so compaction cannot happen between the two reads.
-- **Compaction** runs after 500 updates or when a room empties. It takes a per-room advisory lock, merges the rows it read, and deletes *exactly those row IDs*. Deleting "everything up to the highest ID" could lose a row that got a lower ID but committed later.
+- **Compaction** runs after 500 updates or when a room empties. It takes the advisory lock `hashtextextended('compact:' || room_id, 0)` and does nothing if another instance holds it. It then merges the rows it read, and deletes *exactly those row IDs*. Deleting "everything up to the highest ID" could lose a row that got a lower ID but committed later.
 - **Versions store plain text**, not yrs snapshots. yrs can only rebuild old snapshots when garbage collection is off (**Documented**), which would make every document grow forever.
 - **Restore** is an ordinary edit: the server computes the difference between current and old text and applies it. Nobody needs to reload, and nothing is erased from history.
 
@@ -251,7 +252,8 @@ CI fails if any budget is exceeded. The WASM build uses a separate profile (`opt
 | Key or channel | Purpose | Expiry |
 |---|---|---|
 | `room:{id}` channel | Updates, presence, repair, run output and control events between instances | None |
-| `session:{id}` | Login and guest sessions | 7 days |
+| `session:{id}` | Login and guest sessions. A guest's roles are stored here, because guests have no row in `users` | 7 days |
+| `oauth:{state}` | A login that has started | 10 minutes |
 | `presence:{room}:{instance}` | Who is connected to that instance | 30 s, refreshed every 10 s |
 | `rl:{scope}:{subject}` | Rate-limit counters | Length of the window |
 
@@ -265,7 +267,7 @@ Each channel message carries its sender's instance ID, so an instance ignores it
 
 ---
 
-## 5. WebSocket protocol, version 1
+## 5. Protocols
 
 **Endpoint:** `GET /ws/rooms/{room_id}` with subprotocol `collab.v1`.
 
@@ -338,23 +340,50 @@ Reconnecting uses the same sequence, so offline edits need no special path.
 | 4404 | Room deleted | Go to the room list |
 | 4408 | Client too slow to read | Reconnect and resync |
 | 4409 | Document size limit reached | Reload the server's copy, show an error |
-| 4429 | Too many messages | Reconnect after the given delay |
+| 4429 | Too many messages, or processing time used up (R36) | Reconnect after the given delay |
 
 Reconnect delay starts at 0.5 s and doubles up to 15 s, with random jitter so clients do not all return at once. The server pings every 20 s and drops a connection after 45 s of silence.
 
-### 5.5 Limits
+### 5.5 HTTP endpoints
+
+Pages arrive in Phase 5. They use the same endpoints. Bodies are JSON, and errors look like `{"error": "code"}`.
+
+| Request | Success | Who |
+|---|---|---|
+| `GET /auth/github?next=/path` | 303 to GitHub. `next` must be a path on our own site | Anyone |
+| `GET /auth/callback` | 303 to `next`; to `/?login=cancelled` if the user cancelled | Anyone |
+| `POST /auth/logout` | 204 | Logged in |
+| `GET /api/me` | 200 `{id, login, avatar_url}` | Logged in, else 401 |
+| `POST /api/rooms` `{title, language}` | 201 `{id}` | Logged in, else 401 |
+| `GET /api/rooms/{id}` | 200 `{id, title, language, role}` | Members, else 404 |
+| `PATCH /api/rooms/{id}` `{title}` | 200 | Owner, else 403 |
+| `DELETE /api/rooms/{id}` | 204 | Owner, else 403 |
+| `GET /api/rooms/{id}/links` | 200 `{edit, view}` as paths | Owner, else 403 |
+| `POST /api/rooms/{id}/links/reset` | 200 `{edit, view}` | Owner, else 403 |
+| `GET /r/{id}?k={token}` | 303 to `/r/{id}`, creates a guest session if needed | Anyone with a valid link, else 404 |
+| `GET /r/{id}` | 200 | Members, else 404 |
+| `GET /healthz`, `GET /readyz` | 200 | Anyone |
+
+People without any role get 404 instead of 403 for every room request, so room IDs cannot be probed.
+
+### 5.6 Limits
 
 | Limit | Value |
 |---|---|
 | Incoming frame | 1 MiB |
 | Document text | 512 KiB (UTF-8) |
-| Stored document state, including deleted text | 8 MiB |
-| Text blocks in one incoming frame (proposed in Phase 3) | 10,000 |
-| Authors in one incoming frame (proposed in Phase 3) | 1,000 |
+| Stored document state, including deleted text | 2 MiB (measured below) |
+| Text blocks in one incoming frame | 10,000 |
+| New deletions in one incoming frame | 10,000 separate ranges |
+| Authors in one incoming frame | 1,000 |
+| Authors in one document | 10,000 (every page load that edits is a new author) |
+| Processing time per connection | Burst of 1 s, refilled at 0.1 s per second (R36) |
 | Connections per room | 150 |
 | Outgoing queue per connection | 256 messages or 4 MiB |
 | Incoming messages per connection | 60 per second, burst 120 |
 | Cursor messages sent by a client | 20 per second |
+
+These limits apply to edits from clients (section 2.3). If several instances accept edits at the same moment, a document can end up slightly over the text or state limit. It can then still be read by everyone, and edits that make it smaller are accepted.
 
 A CRDT update cannot be removed once applied, so size is checked **before** applying:
 
@@ -363,7 +392,25 @@ A CRDT update cannot be removed once applied, so size is checked **before** appl
 
 The second step is needed because every update carries a few bytes besides its text. The quick check alone would reject a document of exactly 512 KiB, which R9 allows.
 
-The block and author limits exist because yrs needs much more time for many small blocks at one position than their size suggests. A frame above them closes the connection with 4409. They do not apply to what a browser receives from the server. An honest user can reach them only with more than 10,000 separate changes in one frame, for example by replacing 10,001 matches at once or by making that many scattered edits offline. The reload after 4409 would lose that work, so the browser must split such changes into several frames (Phase 5).
+**Why 2 MiB.** `crates/collab-core/tests/state_size.rs` simulates long use of a document that starts at 100 KiB. Three of ten keystrokes delete, and each author gets a new client ID after 1,000 keystrokes. **Measured** on 2026-12-23:
+
+| Use | Text at the end | State | Sync reply with nothing new |
+|---|---|---|---|
+| 500,000 keystrokes, about 40 at one place before moving on | 295 KiB | 1,037 KiB | 53 KiB |
+| 500,000 keystrokes, about 10 at one place | 294 KiB | 1,592 KiB | 76 KiB |
+| 20 times "replace all" with 5,175 matches | 101 KiB | 1,776 KiB | 19 KiB |
+| 500 pastes and deletions of 6 to 110 KiB | 105 KiB | 164 KiB | under 1 KiB |
+
+Typical heavy use needs half of the limit. In a document full of deleted pieces close to the limit, the largest sync reply of an honest client, with as much text pasted offline as still fits, was 373 KiB, well below the frame limit of 1 MiB. CI runs a short version that fails if the growth per keystroke gets worse. A document that does reach 2 MiB can still be read and copied into a new room.
+
+The limits on blocks, deletions and authors exist because yrs needs much more time for some small inputs than their size suggests. **Measured** in release builds:
+
+| Input | Time without the limit | With the limit |
+|---|---|---|
+| 160,000 separate deletions in a 632 kB frame | 18.5 s | Refused in 3 ms |
+| Loading a document whose 25,000 authors build on each other | 5 s (50,000: over 58 s) | At most 0.25 s, with 10,000 authors |
+
+Deletions that the document already has are not counted, because every sync reply lists them all again. A frame above a limit closes the connection with 4409. An honest user can reach the frame limits only with more than 10,000 separate changes in one frame, for example by replacing 10,001 matches at once or by making that many scattered edits offline. The reload after 4409 would lose that work, so the browser must split such changes into several frames (R37).
 
 ---
 
@@ -480,6 +527,8 @@ GitHub login requests **no scopes**, so it can read only the public profile. The
 
 "No mocks" means Postgres, Redis, Docker and WebSockets are always real. Login tests use a real OAuth server in Docker in place of GitHub, see D4. Each test gets its own database and Redis key prefix, so tests can run in parallel.
 
+**Server tests are black-box.** They start the real `collab-server` program with its own database and Redis prefix, and talk to it only over HTTP and WebSockets. Between the server and its Postgres and Redis sits a small TCP relay inside the test, which can cut or delay the connection. That way a test can take Redis away from one instance without disturbing the others.
+
 ### 8.2 Load test
 
 **Scenario:** 100 clients in one room, split across 2 instances, each making 5 edits per second for 60 seconds.
@@ -514,7 +563,7 @@ The full load test runs by hand because shared CI machines give unreliable timin
 
 - `docker compose up` starts Postgres, Redis, the runner, two web instances and the OAuth test server.
 - Heavy local builds and tests run through the shared lock, so they do not compete with the Lean jobs: `~/projects/lean-bounties/scripts/heavy.sh --wait -- <command>`.
-- `CLAUDE.md`, `.claude/` and `.env` are gitignored. `.env.example` lists variable names without values.
+- `.env` and local tooling files are gitignored. `.env.example` contains only example values, and the server refuses to start with them in production.
 
 ### 8.5 Deployment: budget $0
 
@@ -604,6 +653,7 @@ Rule numbers are permanent. A dropped rule is marked "removed" and its number is
   - Two clients edit during a 30 s disconnect; both sets of edits survive
 - Must fail:
   - Reconnecting after access was removed is refused with 404 and the edits are not applied
+  - An edit whose predecessor was lost is not acknowledged; the server asks for what is missing, and then saves both
 
 **R6. Instances stay in sync even when Redis loses messages.** Layers: I, W
 - Must pass:
@@ -627,8 +677,11 @@ Rule numbers are permanent. A dropped rule is marked "removed" and its number is
 **R9. Size limits are checked before an edit is applied.** Layers: U, I
 - Must pass:
   - Text of exactly 512 KiB is accepted
+  - Two instances each accept an edit that fits, but not both together: both keep both edits, and the text can still shrink
+  - After pasting and deleting 10 MB in one session, an almost empty document can still be edited, and undo still works
 - Must fail:
   - An edit that would exceed the limit: closed with 4409, document unchanged
+  - A frame with more than 10,000 blocks, 10,000 new deletions or 1,000 authors, or that brings the document above 10,000 authors: closed with 4409
   - A frame over 1 MiB: closed with 1009
   - The 151st connection to a room: refused with 503
 
@@ -638,6 +691,28 @@ Rule numbers are permanent. A dropped rule is marked "removed" and its number is
 - Must fail:
   - Two instances compact the same room at once: one is refused the lock and does nothing
   - An update row not read by the compaction is not deleted
+
+**R36. One connection cannot use up the server's processing time.** Layers: U, W
+
+Some small frames take yrs seconds to apply (section 5.6). Each connection therefore has a budget of processing time: a burst of 1 s that refills at 0.1 s per second. The budget belongs to the session and room, so reconnecting does not refill it. A frame is tried in small slices on a copy when it has many blocks, and is given up when the budget runs out. The real document changes only if the whole frame fits. Room work never runs on the threads that serve sockets.
+
+- Must pass:
+  - Honest heavy frames are accepted: a 500 KiB paste, 1,000 replacements in one step, and one hour of offline typing
+  - While a room is under attack, a user in another room still sees edits within 1 s
+- Must fail:
+  - A 35 kB frame with 5,000 blocks at one position: closed with 4429 within 2 s, document unchanged, and others in the same room can still edit
+  - Many smaller frames that are slow only together: closed with 4429
+  - Reconnecting after 4429 and sending the same frame again: closed again within 1 s
+
+**R37. Large edits are split so that the server accepts them.** Layers: U, B (Phase 5)
+
+The browser never sends a frame above the limits in section 5.6. It splits one edit with many separate changes into steps of at most 1,000 changes, and sends each step as its own frame. All steps together are one undo step.
+
+- Must pass:
+  - Replacing 25,000 matches at once: every frame is accepted, the server and other clients show the full result, and one undo brings the old text back
+  - The same edit made while offline is accepted after reconnecting
+- Must fail:
+  - An edit above the text limit is refused as a whole; no part of it is sent
 
 ### Presence
 
@@ -798,6 +873,7 @@ Rule numbers are permanent. A dropped rule is marked "removed" and its number is
   - With one client not reading, the others stay within the latency target
 - Must fail:
   - The slow client is closed with 4408 when its queue is full, and server memory stays bounded
+  - A client that reads nothing at all is dropped 5 s later, because no close message can reach it
 
 **R29. The server shuts down cleanly on SIGINT and SIGTERM.** Layers: I
 - Must pass:
@@ -886,7 +962,7 @@ It was chosen over Dex because its user-info response can carry GitHub's own fie
 
 **What it does not check:** the client secret, and whether the redirect URL is registered. GitHub checks both. The manual check after each deploy covers them, and the README says so.
 
-Every other test creates a session directly in the real Redis and does not involve login.
+All other tests log in through the same server, so no test needs to know how sessions are stored.
 
 ---
 
@@ -899,8 +975,8 @@ Each phase follows the same steps: failing tests, build, adversarial checks, ind
 | 1 | This specification | None |
 | 2 | Workspace, CI and **failing tests** for `collab-core`. Then stop for review | R1 (U, P), R2 (U, P), R7 (U), R8 (P), R9 (U) |
 | 3 | Build `collab-core` until those tests pass | Same as Phase 2 |
-| 4 | Server, Postgres, Redis, WebSockets, access and login | R1 (W), R3 to R6, R8 to R18, R28 to R30, R34 |
-| 5 | Leptos UI, editor, presence, version history, retention | R19, R20, R31, R32, R35, and the browser tests for earlier rules |
+| 4 | Server, Postgres, Redis, WebSockets, access and login | R1 (W), R3 to R6, R8 to R18, R28 to R30, R34, R36 |
+| 5 | Leptos UI, editor, presence, version history, retention | R19, R20, R31, R32, R35, R37, and the browser tests for earlier rules |
 | 6 | Sandbox and rate limits | R21 to R27 |
 | 7 | Load test, deployment, README, live demo | R33, manual checks |
 
@@ -912,8 +988,8 @@ Each phase follows the same steps: failing tests, build, adversarial checks, ind
 | Oracle signup may fail, or the VM may be reclaimed | Plan B, plus rebuild steps in the README |
 | WASM may exceed 650 KB | Measure in Phase 5 and split the room page if needed |
 | Latency targets are estimates | Measure in Phase 7 and publish the real numbers |
-| yrs is slow with many blocks at one position: a hostile 35 kB frame with 5,000 blocks took about 4 s, and slow frames can be repeated | Phase 4: do document work outside the async threads and give each connection a time budget |
-| One edit with 10,000 separate changes, such as "replace all", takes about 3 s | Phase 5: measure in the browser, and split or limit such edits |
-| A sync reply always lists every deleted range, so with hundreds of thousands of them an honest client could exceed 1 MiB | Phase 4: lower the state limit or send the reply in parts |
+| yrs is slow with many blocks at one position: a hostile 35 kB frame with 5,000 blocks took about 4 s, and slow frames can be repeated | R36 |
+| One edit with 10,000 separate changes, such as "replace all", takes about 3 s | R37 |
+| A room can run out of authors (10,000): after years of use, or within a second if someone with edit access does it on purpose. New people then cannot type | The text can still be read and copied into a new room. Restoring a version does not help, because it is an ordinary edit. Open: limit new authors per session |
 | Leptos is pre-1.0 and yrs is 0.x | Exact pins; upgrades are separate changes |
 | The development machine has 6 cores and 11 GB RAM, shared with the Lean jobs | Shared lock for heavy work; full load test only when the machine is idle |
